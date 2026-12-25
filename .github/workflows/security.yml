@@ -14,7 +14,7 @@ permissions:
 jobs:
   trufflehog:
     name: Secret Scanning
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -47,7 +47,7 @@ jobs:
 
   trivy:
     name: Container Vulnerabilities
-    runs-on: [self-hosted, linux, x64, docker]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.2
       
@@ -66,7 +66,7 @@ jobs:
 
   checkov:
     name: IaC Security (${{ matrix.framework }})
-    runs-on: [self-hosted, linux, x64, docker]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +91,7 @@ jobs:
 
   npm-audit:
     name: Dependency Audit
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: actions/setup-node@v6.3.0
@@ -108,7 +108,11 @@ jobs:
 
   gitleaks:
     name: Gitleaks
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    # The action lists the pull request's commits before it scans.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v6.0.2
         with:
