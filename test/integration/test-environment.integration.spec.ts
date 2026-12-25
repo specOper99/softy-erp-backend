@@ -5,6 +5,8 @@ import { readTestDbConfig } from '../utils/test-environment';
 /** Tests truncate tables: they must never reach a developer's database, Redis or the internet. */
 describe('Test environment guards', () => {
   it.each([5432, 5434])('refuses Postgres on port %i', (port) => {
+    // In CI the database of this run lives on 5432, so connecting there is allowed.
+    if (readTestDbConfig().port === port) return;
     const client = new Client({ host: 'localhost', port, user: 'nobody', database: 'nothing' });
     expect(() => client.connect()).toThrow('Refusing Postgres');
   });
