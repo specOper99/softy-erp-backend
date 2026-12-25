@@ -763,8 +763,9 @@ deploy_docker() {
             --env-file .env \
             "${DOCKER_RUN_NETWORK_ARGS[@]}" \
             "${DOCKER_RUN_ENV_OVERRIDES[@]}" \
+            --entrypoint node \
             "$DOCKER_IMAGE" \
-            npm run migration:run:prod || {
+            dist/database/migrate.js || {
             log_warning "Migration failed (may already be applied)"
         }
     fi

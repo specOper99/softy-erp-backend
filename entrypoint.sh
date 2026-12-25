@@ -6,7 +6,7 @@ set -e
 # so this container applies pending migrations, then starts Nest.
 # Keep single-replica when using boot migrate (concurrent migrate races).
 # Admin one-off: node dist/database/migrate.js
-# (or: npm run migration:run:prod)
+# (npm is not in the image)
 
 if [ "${RUN_MIGRATIONS_ON_BOOT:-false}" = "true" ]; then
   echo "RUN_MIGRATIONS_ON_BOOT=true — applying migrations before start..."
