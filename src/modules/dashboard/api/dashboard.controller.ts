@@ -1,9 +1,7 @@
-import { Body, Controller, Get, Put, Query, Res, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Put, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { GlobalCacheInterceptor } from '../../../common/cache/cache.interceptor';
 import { ApiErrorResponses } from '../../../common/decorators';
-import { Cacheable } from '../../../common/decorators/cacheable.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -27,6 +25,7 @@ import {
 import { DashboardPreferencesResponseDto, UpdateDashboardPreferencesDto } from './dto/update-preferences.dto';
 import { UserDashboardConfig } from '../domain/entities/user-preference.entity';
 
+import { CSV_CONTENT_TYPE, toCsv } from '../../../common/utils/csv.util';
 import { ReportGeneratorService } from '../application/report-generator.service';
 
 @ApiTags('Dashboard')
@@ -34,7 +33,6 @@ import { ReportGeneratorService } from '../application/report-generator.service'
 @ApiErrorResponses('BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'TOO_MANY_REQUESTS')
 @Controller('dashboard')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@UseInterceptors(GlobalCacheInterceptor)
 @Roles(Role.ADMIN, Role.OPS_MANAGER)
 export class DashboardController {
   constructor(
@@ -43,7 +41,6 @@ export class DashboardController {
   ) {}
 
   @Get('kpis')
-  @Cacheable()
   @ApiOperation({ summary: 'Get key performance indicators' })
   @ApiQuery({ name: 'period', enum: ReportPeriod, required: false })
   @ApiQuery({ name: 'startDate', required: false })
@@ -56,7 +53,6 @@ export class DashboardController {
   }
 
   @Get('studio-kpis')
-  @Cacheable()
   @ApiOperation({
     summary: 'Get aggregated studio KPIs',
     description: 'Returns all studio metrics in a single call: bookings, tasks, staff, revenue, and notifications',
@@ -135,13 +131,10 @@ export class DashboardController {
     ]);
 
     if (query.format === ExportFormat.PDF) {
-      const pdfBytes = await this.reportGeneratorService.generateDashboardPdf({
-        kpis,
-        revenue,
-        bookingTrends,
-        staffPerformance,
-        packageStats,
-      });
+      const pdfBytes = await this.reportGeneratorService.generateDashboardPdf(
+        { kpis, revenue, bookingTrends, staffPerformance, packageStats },
+        await this.dashboardService.getReportDates(query),
+      );
 
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader(
@@ -150,56 +143,40 @@ export class DashboardController {
       );
       res.send(Buffer.from(pdfBytes));
     } else {
-      // CSV export
-      const csvRows: string[] = [];
-
-      // KPIs section
-      csvRows.push('=== KEY PERFORMANCE INDICATORS ===');
-      csvRows.push('Metric,Value');
-      csvRows.push(`Total Revenue,${kpis.totalRevenue}`);
-      csvRows.push(`Total Bookings,${kpis.totalBookings}`);
-      csvRows.push(`Task Completion Rate,${kpis.taskCompletionRate.toFixed(2)}%`);
-      csvRows.push(`Average Booking Value,${kpis.averageBookingValue.toFixed(2)}`);
-      csvRows.push(`Active Staff Count,${kpis.activeStaffCount}`);
-      csvRows.push('');
-
-      // Revenue section
-      csvRows.push('=== REVENUE BY MONTH ===');
-      csvRows.push('Month,Revenue,Payouts,Net');
-      revenue.revenueByMonth.forEach((r) => {
-        csvRows.push(`${r.month},${r.revenue},${r.payouts},${r.net}`);
-      });
-      csvRows.push('');
-
-      // Booking trends section
-      csvRows.push('=== BOOKING TRENDS ===');
-      csvRows.push('Date,Total,Confirmed,Completed,Cancelled');
-      bookingTrends.forEach((b) => {
-        csvRows.push(
-          `${b.date},${b.totalBookings},${b.confirmedBookings},${b.completedBookings},${b.cancelledBookings}`,
-        );
-      });
-      csvRows.push('');
-
-      // Staff performance section
-      csvRows.push('=== STAFF PERFORMANCE ===');
-      csvRows.push('Staff Name,Completed Tasks,Total Commission');
-      staffPerformance.forEach((s) => {
-        csvRows.push(`${s.staffName},${s.completedTasks},${s.totalCommission}`);
-      });
-      csvRows.push('');
-
-      // Package stats section
-      csvRows.push('=== PACKAGE STATISTICS ===');
-      csvRows.push('Package Name,Booking Count,Total Revenue');
-      packageStats.forEach((p) => {
-        csvRows.push(`${p.packageName},${p.bookingCount},${p.totalRevenue}`);
-      });
-
-      const csvContent = csvRows.join('\n');
+      const csvContent = toCsv([
+        ['KEY PERFORMANCE INDICATORS'],
+        ['Metric', 'Value'],
+        ['Total Revenue', kpis.totalRevenue],
+        ['Total Bookings', kpis.totalBookings],
+        ['Task Completion Rate', `${kpis.taskCompletionRate.toFixed(2)}%`],
+        ['Average Booking Value', kpis.averageBookingValue.toFixed(2)],
+        ['Active Staff Count', kpis.activeStaffCount],
+        [''],
+        ['REVENUE BY MONTH'],
+        ['Month', 'Revenue', 'Payouts', 'Net'],
+        ...revenue.revenueByMonth.map((r) => [r.month, r.revenue, r.payouts, r.net]),
+        [''],
+        ['BOOKING TRENDS'],
+        ['Date', 'Total', 'Confirmed', 'Completed', 'Cancelled'],
+        ...bookingTrends.map((b) => [
+          b.date,
+          b.totalBookings,
+          b.confirmedBookings,
+          b.completedBookings,
+          b.cancelledBookings,
+        ]),
+        [''],
+        ['STAFF PERFORMANCE'],
+        ['Staff Name', 'Completed Tasks', 'Total Commission'],
+        ...staffPerformance.map((s) => [s.staffName, s.completedTasks, s.totalCommission]),
+        [''],
+        ['PACKAGE STATISTICS'],
+        ['Package Name', 'Booking Count', 'Total Revenue'],
+        ...packageStats.map((p) => [p.packageName, p.bookingCount, p.totalRevenue]),
+      ]);
       const filename = `dashboard-report-${new Date().toISOString().split('T')[0]}.csv`;
 
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', CSV_CONTENT_TYPE);
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.send(csvContent);
     }

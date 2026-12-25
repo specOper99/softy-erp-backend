@@ -85,6 +85,9 @@ describe('AuthService - Comprehensive Tests', () => {
       refreshToken: 'mock-refresh-token',
       expiresIn: 900,
     }),
+    signAccessToken: jest.fn().mockReturnValue('signed-access-token'),
+    rotateRefreshToken: jest.fn(),
+    revokeTokenFamily: jest.fn().mockResolvedValue(1),
     accessTokenExpiresIn: 900,
     refreshTokenExpiresIn: 7,
     hashToken: jest.fn().mockReturnValue('mock-token-hash'),
@@ -305,7 +308,7 @@ describe('AuthService - Comprehensive Tests', () => {
       expect(result.user!.role).toBe(Role.ADMIN);
     });
 
-    it('should fail registration if verification email cannot be sent', async () => {
+    it('reports success when only the verification email fails, because the account exists', async () => {
       mockTenantsService.findBySlug.mockRejectedValue(new NotFoundException('Not Found'));
       mockTenantsService.createWithManager.mockResolvedValue(mockTenant);
       mockUsersService.findByEmailGlobal.mockResolvedValue(null);
@@ -319,9 +322,21 @@ describe('AuthService - Comprehensive Tests', () => {
         companyName: 'Fail Tenant',
       };
 
-      await expect(service.register(dto)).rejects.toThrow('Mail error');
-      // Transaction commits before email sending, so no rollback expected
+      await expect(service.register(dto)).resolves.toHaveProperty('accessToken', 'mock-jwt-token');
       expect(mockQueryRunner.rollbackTransaction).not.toHaveBeenCalled();
+    });
+
+    it('gives a studio with an Arabic name a usable slug', async () => {
+      mockTenantsService.createWithManager.mockResolvedValue(mockTenant);
+      mockUsersService.findByEmailGlobal.mockResolvedValue(null);
+      mockUsersService.createWithManager.mockResolvedValue(mockUser);
+
+      await service.register({ email: 'noor@example.com', password: TEST_PASSWORD, companyName: 'استوديو نور' });
+
+      expect(mockTenantsService.createWithManager).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ slug: expect.stringMatching(/^studio-[0-9a-f]{8}$/) }),
+      );
     });
 
     it('should throw ConflictException if user already exists', async () => {
@@ -395,6 +410,30 @@ describe('AuthService - Comprehensive Tests', () => {
       await new Promise(process.nextTick);
 
       expect(loggerSpy).toHaveBeenCalledWith(expect.stringContaining("suspicious_activity_check'"));
+    });
+
+    it('runs both sign-in alerts inside the studio of the user, so their emails can be queued', async () => {
+      jest.mocked(TenantContextService.getTenantId).mockRestore();
+      mockUsersService.findByEmailWithMfaSecretGlobal.mockResolvedValue(mockUser);
+      mockUsersService.validatePassword.mockResolvedValue(true);
+      const tenants: Array<string | undefined> = [];
+      const recordTenant = () => {
+        tenants.push(TenantContextService.getTenantId());
+        return Promise.resolve();
+      };
+      mockSessionService.checkSuspiciousActivity.mockImplementationOnce(recordTenant);
+      mockSessionService.checkNewDevice.mockImplementationOnce(recordTenant);
+      mockTokenService.generateTokens.mockImplementationOnce((user, context, _rememberMe, onNewDevice) => {
+        onNewDevice?.(user.id, context.userAgent, context.ipAddress);
+        return Promise.resolve({ accessToken: 'mock-jwt-token', refreshToken: 'mock-refresh-token', expiresIn: 900 });
+      });
+
+      await service.login(
+        { email: 'test@example.com', password: TEST_PASSWORD },
+        { ipAddress: '1.2.3.4', userAgent: 'ua' },
+      );
+
+      expect(tenants).toEqual([mockUser.tenantId, mockUser.tenantId]);
     });
 
     it('should not fail login if new device check fails', async () => {
@@ -536,82 +575,47 @@ describe('AuthService - Comprehensive Tests', () => {
     });
   });
 
+  // The rotation rules themselves run against a real database in auth-refresh.integration.spec.ts.
   describe('refreshTokens', () => {
-    it('should issue new tokens on likely concurrent refresh without revoking all sessions', async () => {
-      const now = Date.now();
-      const createdAt = new Date(now - 60 * 60 * 1000);
-      const expiresAt = new Date(createdAt.getTime() + 7 * 24 * 60 * 60 * 1000);
-      mockTransactionManager.findOne.mockResolvedValue({
-        id: 'rt-1',
-        userId: mockUser.id,
-        isRevoked: true,
-        lastUsedAt: new Date(now - 100),
-        createdAt,
-        expiresAt,
-        ipAddress: '1.2.3.4',
-        userAgent: 'ua',
-        user: mockUser,
-        isValid: () => false,
-      });
-      await expect(service.refreshTokens('refresh', { ipAddress: '1.2.3.4', userAgent: 'ua' })).resolves.toEqual(
-        expect.objectContaining({ accessToken: 'mock-jwt-token' }),
-      );
-      expect(mockTokenService.generateTokens).toHaveBeenCalled();
+    const session = { id: 'rt-1', userId: mockUser.id };
 
-      expect(mockTransactionManager.update).not.toHaveBeenCalledWith(
-        RefreshToken,
-        expect.objectContaining({ userId: mockUser.id, isRevoked: false }),
-        expect.objectContaining({ isRevoked: true }),
-      );
+    it('returns the rotated token with a fresh access token', async () => {
+      mockTokenService.rotateRefreshToken.mockResolvedValue({ kind: 'ok', refreshToken: 'next', session });
+      mockTransactionManager.findOne.mockResolvedValue(mockUser);
+
+      await expect(service.refreshTokens('refresh')).resolves.toEqual({
+        accessToken: 'signed-access-token',
+        refreshToken: 'next',
+        expiresIn: 900,
+      });
+      expect(mockTokenService.revokeTokenFamily).not.toHaveBeenCalled();
     });
 
-    it('should revoke all sessions on suspected token reuse (revoked token used later)', async () => {
-      const createdAt = new Date(Date.now() - 60 * 60 * 1000);
-      const expiresAt = new Date(createdAt.getTime() + 7 * 24 * 60 * 60 * 1000);
-      mockTransactionManager.findOne.mockResolvedValue({
-        id: 'rt-1',
-        userId: mockUser.id,
-        isRevoked: true,
-        lastUsedAt: new Date(Date.now() - 60_000),
-        createdAt,
-        expiresAt,
-        ipAddress: '1.2.3.4',
-        userAgent: 'ua',
-        user: mockUser,
-        isValid: () => false,
+    it('revokes the family after the transaction has ended, so the 401 cannot roll it back', async () => {
+      const order: string[] = [];
+      mockTokenService.rotateRefreshToken.mockImplementation(async () => {
+        order.push('rotate');
+        return { kind: 'reused', session };
+      });
+      mockTokenService.revokeTokenFamily.mockImplementation(async () => {
+        order.push('revoke');
+        return 1;
+      });
+      const dataSource = (service as unknown as { dataSource: { transaction: jest.Mock } }).dataSource;
+      dataSource.transaction.mockImplementationOnce(async (work: (manager: unknown) => Promise<unknown>) => {
+        const result = await work(mockTransactionManager);
+        order.push('commit');
+        return result;
       });
 
-      await expect(service.refreshTokens('refresh', { ipAddress: '1.2.3.4', userAgent: 'ua' })).rejects.toThrow(
-        UnauthorizedException,
-      );
-
-      expect(mockTransactionManager.update).toHaveBeenCalledWith(
-        RefreshToken,
-        { userId: mockUser.id, isRevoked: false },
-        { isRevoked: true },
-      );
+      await expect(service.refreshTokens('refresh')).rejects.toThrow(UnauthorizedException);
+      expect(order).toEqual(['rotate', 'commit', 'revoke']);
     });
 
-    it('should preserve remember-me lifetime when rotating a long-lived refresh token', async () => {
-      const createdAt = new Date(Date.now() - 60 * 60 * 1000);
-      const expiresAt = new Date(createdAt.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-      mockTransactionManager.findOne.mockResolvedValue({
-        id: 'rt-remember',
-        userId: mockUser.id,
-        isRevoked: false,
-        lastUsedAt: null,
-        createdAt,
-        expiresAt,
-        ipAddress: '1.2.3.4',
-        userAgent: 'ua',
-        user: mockUser,
-        isValid: () => true,
-      });
-
-      await service.refreshTokens('refresh', { ipAddress: '1.2.3.4', userAgent: 'ua' });
-
-      expect((mockTokenService.generateTokens as jest.Mock).mock.calls[0]?.[2]).toBe(true);
+    it('rejects an unknown token without revoking anything', async () => {
+      mockTokenService.rotateRefreshToken.mockResolvedValue({ kind: 'invalid' });
+      await expect(service.refreshTokens('refresh')).rejects.toThrow(UnauthorizedException);
+      expect(mockTokenService.revokeTokenFamily).not.toHaveBeenCalled();
     });
   });
 
@@ -652,8 +656,8 @@ describe('AuthService - Comprehensive Tests', () => {
     });
 
     it('should disable MFA', async () => {
-      await service.disableMfa(mockUser as unknown as User);
-      expect(mockMfaService.disableMfa).toHaveBeenCalledWith(mockUser);
+      await service.disableMfa(mockUser as unknown as User, { password: 'x' });
+      expect(mockMfaService.disableMfa).toHaveBeenCalledWith(mockUser, { password: 'x' });
     });
   });
 
@@ -673,14 +677,31 @@ describe('AuthService - Comprehensive Tests', () => {
         ...mockToken,
         used: true,
       });
+      // This route has no signed-in tenant, and the real update() refuses to run without one.
+      const runInTenant = jest.spyOn(TenantContextService, 'run');
       mockUsersService.update.mockResolvedValue(mockUser);
 
       const result = await service.verifyEmail('valid-token');
 
       expect(result).toBe(true);
+      expect(runInTenant).toHaveBeenCalledWith(mockUser.tenantId, expect.any(Function));
       expect(mockUsersService.update).toHaveBeenCalledWith(mockUser.id, {
         emailVerified: true,
       });
+    });
+
+    it('leaves the token usable when verification fails, so the link can be tried again', async () => {
+      mockEmailVerificationRepository.save.mockClear();
+      mockEmailVerificationRepository.findOne.mockResolvedValue({
+        email: 'a@b.c',
+        used: false,
+        isExpired: () => false,
+      });
+      mockUsersService.findByEmailGlobal.mockResolvedValue(mockUser);
+      mockUsersService.update.mockRejectedValue(new Error('db down'));
+
+      await expect(service.verifyEmail('valid-token')).rejects.toThrow('db down');
+      expect(mockEmailVerificationRepository.save).not.toHaveBeenCalled();
     });
 
     it('should throw UnauthorizedException if token invalid', async () => {
@@ -716,6 +737,18 @@ describe('AuthService - Comprehensive Tests', () => {
         'NewPassword123!',
         expect.any(Function),
       );
+    });
+
+    it('signs out all sessions and lifts the lockout once the password is reset', async () => {
+      const clearAttempts = jest.spyOn(lockoutService, 'clearAttempts').mockResolvedValue(undefined);
+      jest
+        .spyOn(passwordService, 'resetPassword')
+        .mockImplementation(async (_token, _password, onComplete) => onComplete?.(mockUser as unknown as User));
+
+      await service.resetPassword('valid-token', 'NewPassword123!');
+
+      expect(mockTokenService.revokeAllUserTokens).toHaveBeenCalledWith(mockUser.id);
+      expect(clearAttempts).toHaveBeenCalledWith(mockUser.email);
     });
   });
 

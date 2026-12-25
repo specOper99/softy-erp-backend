@@ -225,15 +225,9 @@ env_wizard() {
     DB_DATABASE=${DB_DATABASE:-softy}
     sed -i.bak "s|^DB_DATABASE=.*|DB_DATABASE=${DB_DATABASE}|" "${BACKEND_DIR}/.env"
     
-    # Set DB_SYNCHRONIZE based on environment
-    if [ "$NODE_ENV" = "production" ]; then
-        sed -i.bak "s|^DB_SYNCHRONIZE=.*|DB_SYNCHRONIZE=false|" "${BACKEND_DIR}/.env"
-        log "Set DB_SYNCHRONIZE=false for production"
-    else
-        read -p "Enable DB Synchronize (auto-create tables)? [true]: " DB_SYNCHRONIZE
-        DB_SYNCHRONIZE=${DB_SYNCHRONIZE:-true}
-        sed -i.bak "s|^DB_SYNCHRONIZE=.*|DB_SYNCHRONIZE=${DB_SYNCHRONIZE}|" "${BACKEND_DIR}/.env"
-    fi
+    # The app refuses to boot with DB_SYNCHRONIZE=true in any environment; migrations own the schema.
+    sed -i.bak "s|^DB_SYNCHRONIZE=.*|DB_SYNCHRONIZE=false|" "${BACKEND_DIR}/.env"
+    log "Set DB_SYNCHRONIZE=false (schema changes go through migrations)"
     
     read -p "Enable Database Logging? [true]: " DB_LOGGING
     DB_LOGGING=${DB_LOGGING:-true}
@@ -769,8 +763,9 @@ deploy_docker() {
             --env-file .env \
             "${DOCKER_RUN_NETWORK_ARGS[@]}" \
             "${DOCKER_RUN_ENV_OVERRIDES[@]}" \
+            --entrypoint node \
             "$DOCKER_IMAGE" \
-            npm run migration:run:prod || {
+            dist/database/migrate.js || {
             log_warning "Migration failed (may already be applied)"
         }
     fi

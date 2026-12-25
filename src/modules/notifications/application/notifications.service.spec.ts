@@ -1,7 +1,7 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import type { NotificationPreference } from '../domain/entities/notification-preference.entity';
-import { NotificationType } from '../domain/enums/notification.enum';
+import { NotificationFrequency, NotificationType } from '../domain/enums/notification.enum';
 import { NotificationPreferencesService } from './notification-preferences.service';
 import { NotificationsService } from './notifications.service';
 
@@ -52,6 +52,18 @@ describe('NotificationsService', () => {
       preferencesService.getPreference.mockResolvedValue({
         emailEnabled: false,
         inAppEnabled: true,
+      } as unknown as NotificationPreference);
+
+      const result = await service.shouldSendEmail(mockUserId, NotificationType.BOOKING_UPDATED);
+
+      expect(result).toBe(false);
+    });
+
+    it('should return false when the frequency is NONE', async () => {
+      preferencesService.getPreference.mockResolvedValue({
+        emailEnabled: true,
+        inAppEnabled: true,
+        frequency: NotificationFrequency.NONE,
       } as unknown as NotificationPreference);
 
       const result = await service.shouldSendEmail(mockUserId, NotificationType.BOOKING_UPDATED);

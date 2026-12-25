@@ -1,11 +1,13 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
-import { FinanceService } from '../../finance/application/finance.service';
+import { MathUtils } from '../../../common/utils/math.utils';
+import { FINANCE_POSTING_PORT, type FinancePostingPort } from '../../finance/application/ports/finance-posting.port';
 import { Invoice } from '../../finance/domain/entities/invoice.entity';
 import { Transaction } from '../../finance/domain/entities/transaction.entity';
 import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
 import { TaskAssignee } from '../../tasks/domain/entities/task-assignee.entity';
 import { Task } from '../../tasks/domain/entities/task.entity';
+import { getCommissionHolders, getCreditedPending } from '../../tasks/domain/helpers/pending-commission.helper';
 import { Booking } from '../domain/entities/booking.entity';
 
 export type ConfirmDepositResult = {
@@ -19,7 +21,7 @@ export type ConfirmDepositResult = {
  */
 @Injectable()
 export class BookingFinanceEffectsService {
-  constructor(private readonly financeService: FinanceService) {}
+  constructor(@Inject(FINANCE_POSTING_PORT) private readonly financeService: FinancePostingPort) {}
 
   /**
    * Posts remaining deposit as INCOME when confirm settles unpaid deposit.
@@ -33,7 +35,7 @@ export class BookingFinanceEffectsService {
       return { depositTx: null, transactionId: null };
     }
 
-    const remainingDeposit = depositAmount - alreadyPaid;
+    const remainingDeposit = MathUtils.subtract(depositAmount, alreadyPaid);
 
     const depositTx = await this.financeService.createTransactionWithManager(manager, {
       type: TransactionType.INCOME,
@@ -45,14 +47,15 @@ export class BookingFinanceEffectsService {
       revenueAccountCode: booking.servicePackage?.revenueAccountCode,
     });
 
-    booking.amountPaid = alreadyPaid + remainingDeposit;
+    booking.amountPaid = MathUtils.add(alreadyPaid, remainingDeposit);
     booking.paymentStatus = booking.derivePaymentStatus();
 
     return { depositTx, transactionId: depositTx.id };
   }
 
   /**
-   * Transfers pending commission for cancelled booking tasks (assignee or legacy assignee).
+   * Takes back the pending commission that cancelled booking tasks were credited with. Tasks assigned before
+   * pending was tracked may hold less than their snapshot, which must not block the cancellation.
    */
   async reverseTaskCommissions(manager: EntityManager, tenantId: string, bookingTasks: Task[]): Promise<void> {
     const taskIds = bookingTasks.map((task) => task.id);
@@ -70,26 +73,20 @@ export class BookingFinanceEffectsService {
       }
     }
 
+    const amountByUser = new Map<string, number>();
     for (const task of bookingTasks) {
-      const taskAssignees = taskAssigneesByTaskId.get(task.id) ?? [];
-      if (taskAssignees.length > 0) {
-        for (const assignee of taskAssignees) {
-          const assigneeCommission = Number(assignee.commissionSnapshot) || 0;
-          if (assigneeCommission > 0) {
-            await this.financeService.transferPendingCommission(
-              manager,
-              assignee.userId,
-              undefined,
-              assigneeCommission,
-            );
-          }
+      for (const holder of getCommissionHolders(task, taskAssigneesByTaskId.get(task.id) ?? [])) {
+        if (holder.amount > 0) {
+          amountByUser.set(holder.userId, MathUtils.add(amountByUser.get(holder.userId) ?? 0, holder.amount));
         }
-        continue;
       }
+    }
 
-      const legacyCommission = Number(task.commissionSnapshot) || 0;
-      if (task.assignedUserId && legacyCommission > 0) {
-        await this.financeService.transferPendingCommission(manager, task.assignedUserId, undefined, legacyCommission);
+    const credited = await getCreditedPending(manager, tenantId, amountByUser, taskIds);
+    for (const userId of [...credited.keys()].sort((a, b) => a.localeCompare(b))) {
+      const amount = credited.get(userId) ?? 0;
+      if (amount > 0) {
+        await this.financeService.transferPendingCommission(manager, userId, undefined, amount);
       }
     }
   }
@@ -105,17 +102,17 @@ export class BookingFinanceEffectsService {
       },
     });
 
-    const netIncome = ledgerRows.reduce((sum, tx) => {
-      if (tx.voidedAt) return sum;
+    // A voided row and the row that reverses it cancel each other out, so neither counts.
+    const activeRows = ledgerRows.filter((tx) => !tx.voidedAt && tx.reversalOfId == null);
+
+    const netIncome = activeRows.reduce((sum, tx) => {
       const amount = Number(tx.amount) || 0;
-      if (tx.type === TransactionType.INCOME) return sum + amount;
-      if (tx.type === TransactionType.REFUND) return sum - Math.abs(amount);
+      if (tx.type === TransactionType.INCOME) return MathUtils.add(sum, amount);
+      if (tx.type === TransactionType.REFUND) return MathUtils.subtract(sum, Math.abs(amount));
       return sum;
     }, 0);
 
-    const hasExistingReversal = ledgerRows.some(
-      (tx) => !tx.voidedAt && (tx.category === 'Booking Reversal' || tx.reversalOfId != null),
-    );
+    const hasExistingReversal = activeRows.some((tx) => tx.category === 'Booking Reversal');
 
     if (netIncome <= 0 || hasExistingReversal) {
       return null;

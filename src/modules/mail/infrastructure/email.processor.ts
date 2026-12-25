@@ -84,20 +84,12 @@ export class EmailProcessor extends WorkerHost {
             });
             break;
 
+          // Nothing queues these types any more; the outbox consumer sends them directly. Older versions
+          // re-queued them forever, so drop what is left in Redis instead of mailing stale receipts.
           case 'booking-cancellation':
-            await this.mailService.sendCancellationEmail({
-              ...jobData.data,
-              eventDate: new Date(jobData.data.eventDate),
-              cancelledAt: new Date(jobData.data.cancelledAt),
-            });
-            break;
-
           case 'payment-receipt':
-            await this.mailService.sendPaymentReceipt({
-              ...jobData.data,
-              eventDate: new Date(jobData.data.eventDate),
-            });
-            break;
+            this.logger.warn(`Dropped legacy email job ${job.id}: ${jobData.type}`);
+            return;
 
           default:
             this.logger.warn(`Unknown email job type: ${(jobData as EmailJobData).type} `);

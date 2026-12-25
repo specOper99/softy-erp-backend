@@ -9,7 +9,7 @@ This repo enforces tenant isolation as a _code contract_ (not just a convention)
 
 Implementation:
 
-- `src/modules/tenants/middleware/tenant.middleware.ts` extracts `tenantId` from the JWT (signature verified) and establishes tenant context.
+- `src/modules/tenants/infrastructure/middleware/tenant.middleware.ts` extracts `tenantId` from the JWT (signature verified) and establishes tenant context.
 
 ## Tenant Context Propagation
 
@@ -19,7 +19,8 @@ Implementation:
 Implementation:
 
 - `src/common/services/tenant-context.service.ts` (AsyncLocalStorage-backed)
-- `src/modules/tenants/middleware/tenant.middleware.ts` (per-request `run(...)`)
+- `src/modules/tenants/infrastructure/middleware/tenant.middleware.ts` (per-request `run(...)`)
+- CI gate: `scripts/ci/check-tenant-contract.ts`
 
 Contract:
 
@@ -59,7 +60,9 @@ Known allowlists (explicit and conservative):
   - `src/modules/health/`
   - `src/modules/metrics/`
 - Allowlisted global entities/paths (examples): `Tenant`, `OutboxEvent`, and a small set of exact files referenced in `scripts/ci/check-tenant-contract.ts` (`RAW_REPOSITORY_ALLOWLIST`).
-- File-path specific allowlist (`FILE_PATH_ALLOWLIST`): Empty after remediation. Auth bootstrap global user lookups live on `UserRepository` helpers (`findByEmailGlobal`, etc.) rather than a service-level raw `Repository` injection.
+- File-path specific allowlist (`FILE_PATH_ALLOWLIST`):
+  - `src/common/services/soft-delete-retention.service.ts` — Phase 5 cross-tenant retention sweeper for soft-deleted Client/Profile/Booking rows (system cron; not request ALS scope).
+- Auth bootstrap global user lookups live on `UserRepository` helpers (`findByEmailGlobal`, etc.) rather than a service-level raw `Repository` injection.
 
 ## Query Safety Contract (QueryBuilder)
 

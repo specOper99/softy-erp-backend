@@ -1,6 +1,9 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { UpdateNotificationPreferenceDto } from '../api/dto/notification-preference.dto';
 import { NotificationPreference } from '../domain/entities/notification-preference.entity';
 import { NotificationFrequency, NotificationType } from '../domain/enums/notification.enum';
 import { NotificationPreferenceRepository } from '../infrastructure/notification-preference.repository';
@@ -72,6 +75,28 @@ describe('NotificationPreferencesService', () => {
 
       expect(result).toHaveLength(0);
     });
+  });
+
+  it('shows and stores a digest, which nothing sends, as what it does: immediate', async () => {
+    const digest = () => ({ ...mockPreference, frequency: NotificationFrequency.DAILY_DIGEST });
+    preferenceRepository.find.mockResolvedValue([digest()]);
+    preferenceRepository.findOne.mockResolvedValue(digest());
+    preferenceRepository.save.mockImplementation(async (preference) => preference);
+
+    const listed = await service.getUserPreferences(mockUserId);
+    const updated = await service.updatePreferences(mockUserId, [
+      { notificationType: NotificationType.BOOKING_UPDATED, emailEnabled: false },
+    ]);
+
+    expect(listed[0]!.frequency).toBe(NotificationFrequency.IMMEDIATE);
+    expect(updated[0]!.frequency).toBe(NotificationFrequency.IMMEDIATE);
+  });
+
+  it('does not accept a digest', async () => {
+    const dto = (frequency: string) =>
+      plainToInstance(UpdateNotificationPreferenceDto, { notificationType: 'BOOKING_UPDATED', frequency });
+    expect(await validate(dto('DAILY_DIGEST'))).toHaveLength(1);
+    expect(await validate(dto('NONE'))).toHaveLength(0);
   });
 
   describe('updatePreferences', () => {

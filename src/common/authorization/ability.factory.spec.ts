@@ -1,6 +1,10 @@
-import { subject } from '@casl/ability';
+import { subject as tagged } from '@casl/ability';
 import { Role } from '../../modules/users/domain/enums/role.enum';
 import { AbilityFactory } from './ability.factory';
+
+/** A plain record tagged with its CASL subject, as the ownership guard passes it. */
+const subject = (type: string, attributes: Record<string, unknown>): Record<string, unknown> =>
+  tagged(type, attributes);
 
 describe('AbilityFactory', () => {
   const factory = new AbilityFactory();
@@ -43,6 +47,17 @@ describe('AbilityFactory', () => {
 
   it('maps entity names to CASL subjects for shadow comparisons', () => {
     expect(factory.mapResourceType('Invoice')).toBe('Invoice');
+    expect(factory.mapResourceType('Profile')).toBe('Profile');
     expect(factory.mapResourceType('UnknownEntity')).toBeNull();
+  });
+
+  it('grants OPS_MANAGER read Profile and FIELD_STAFF own profile read', () => {
+    const ops = factory.build({ ...baseUser, role: Role.OPS_MANAGER });
+    expect(ops.can('read', 'Profile')).toBe(true);
+    expect(ops.can('delete', 'Profile')).toBe(false);
+
+    const staff = factory.build({ ...baseUser, role: Role.FIELD_STAFF });
+    expect(staff.can('read', subject('Profile', { userId: 'u1', tenantId: 't1' }))).toBe(true);
+    expect(staff.can('read', subject('Profile', { userId: 'other', tenantId: 't1' }))).toBe(false);
   });
 });

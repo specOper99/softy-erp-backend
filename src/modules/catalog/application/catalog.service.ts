@@ -5,7 +5,7 @@ import { AvailabilityCacheOwnerService } from '../../../common/cache/availabilit
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
 import { createPaginatedResponse, PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
@@ -67,7 +67,10 @@ export class CatalogService {
     return savedPkg;
   }
 
-  async findAllPackages(query: PaginationDto = new PaginationDto(), nocache = false): Promise<ServicePackage[]> {
+  async findAllPackages(
+    query: CombinedPaginationDto = new CombinedPaginationDto(),
+    nocache = false,
+  ): Promise<ServicePackage[]> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const cacheKey = this.getPackagesCacheKey(tenantId);
 
@@ -168,6 +171,26 @@ export class CatalogService {
     return pkg;
   }
 
+  private assertPackageUpdateValid(dto: UpdateServicePackageDto): void {
+    if (dto.price !== undefined && dto.price <= 0) {
+      throw new BadRequestException('catalog.price_must_be_positive');
+    }
+    if (dto.requiredStaffCount !== undefined && dto.requiredStaffCount < 1) {
+      throw new BadRequestException('catalog.required_staff_count_must_be_at_least_one');
+    }
+  }
+
+  private applyPackageDto(pkg: ServicePackage, dto: UpdateServicePackageDto): void {
+    if (dto.name !== undefined) pkg.name = dto.name;
+    if (dto.description !== undefined) pkg.description = dto.description;
+    if (dto.price !== undefined) pkg.price = dto.price;
+    if (dto.isActive !== undefined) pkg.isActive = dto.isActive;
+    if (dto.durationMinutes !== undefined) pkg.durationMinutes = dto.durationMinutes;
+    if (dto.requiredStaffCount !== undefined) pkg.requiredStaffCount = dto.requiredStaffCount;
+    if (dto.revenueAccountCode !== undefined) pkg.revenueAccountCode = dto.revenueAccountCode;
+    if (dto.skipStaffCheck !== undefined) pkg.skipStaffCheck = dto.skipStaffCheck;
+  }
+
   async updatePackage(id: string, dto: UpdateServicePackageDto): Promise<ServicePackage> {
     const pkg = await this.findPackageById(id);
     const oldValues = {
@@ -178,22 +201,8 @@ export class CatalogService {
       requiredStaffCount: pkg.requiredStaffCount,
     };
 
-    if (dto.price !== undefined && dto.price <= 0) {
-      throw new BadRequestException('catalog.price_must_be_positive');
-    }
-
-    if (dto.requiredStaffCount !== undefined && dto.requiredStaffCount < 1) {
-      throw new BadRequestException('catalog.required_staff_count_must_be_at_least_one');
-    }
-
-    if (dto.name !== undefined) pkg.name = dto.name;
-    if (dto.description !== undefined) pkg.description = dto.description;
-    if (dto.price !== undefined) pkg.price = dto.price;
-    if (dto.isActive !== undefined) pkg.isActive = dto.isActive;
-    if (dto.durationMinutes !== undefined) pkg.durationMinutes = dto.durationMinutes;
-    if (dto.requiredStaffCount !== undefined) pkg.requiredStaffCount = dto.requiredStaffCount;
-    if (dto.revenueAccountCode !== undefined) pkg.revenueAccountCode = dto.revenueAccountCode;
-    if (dto.skipStaffCheck !== undefined) pkg.skipStaffCheck = dto.skipStaffCheck;
+    this.assertPackageUpdateValid(dto);
+    this.applyPackageDto(pkg, dto);
 
     const priceChanged = dto.price !== undefined && dto.price !== oldValues.price;
     const tenantId = TenantContextService.getTenantIdOrThrow();

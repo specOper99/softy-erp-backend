@@ -11,6 +11,7 @@
   "user_not_found": "User not found",
   "message_unavailable": "Something went wrong. Please try again.",
   "repository_not_provided": "Repository access is not configured",
+  "soft_delete_unsupported": "Soft-delete is not supported for this entity",
   "unsafe_tenant_query": "Invalid tenant query",
   "invalid_tenant_query_parameters": "Invalid tenant query parameters",
   "too_many_ids": "Too many identifiers in the request",

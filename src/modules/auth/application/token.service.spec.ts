@@ -94,6 +94,7 @@ describe('TokenService', () => {
           email: user.email,
           role: user.role,
           tenantId: user.tenantId,
+          sid: 'rt-1',
         },
         expect.any(Object),
       );

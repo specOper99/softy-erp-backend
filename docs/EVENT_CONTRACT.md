@@ -2,7 +2,7 @@
 
 ## Durable delivery (Architecture Cleanup Phase 2)
 
-PostgreSQL transactional outbox → BullMQ relay is the target for categorized durable events. Envelope fields: `eventId`, `eventType`, `eventVersion`, `tenantId`, `aggregateType`, `aggregateId`, `occurredAt`, `payload`, optional `correlationId`. Consumer inbox dedupe: `(consumerName, eventId)`.
+PostgreSQL transactional outbox → relay (BullMQ, or in process without background jobs) is the target for categorized durable events. Envelope fields: `eventId`, `eventType`, `eventVersion`, `tenantId`, `aggregateType`, `aggregateId`, `occurredAt`, `payload`, optional `correlationId`. Consumer inbox dedupe: `(consumerName, eventId)`.
 
 Category membership is defined in `src/common/events/outbox-envelope.ts` (source of truth for kill-switch routing). **As of 2026-07-10:**
 
@@ -11,6 +11,7 @@ Category membership is defined in `src/common/events/outbox-envelope.ts` (source
 | financial | `durable-financial-outbox-events` | `PaymentRecordedEvent`, `RefundRecordedEvent` |
 | notification | `durable-notification-outbox-events` | `BookingCreatedEvent`, `BookingCompletedEvent`, `TaskAssignedEvent`, `TaskCompletedEvent` |
 | mail | `durable-mail-outbox-events` | `BookingConfirmedEvent`, `BookingCancelledEvent`, `BookingRescheduledEvent`, `PaymentRecordedEvent`, `TaskAssignedEvent` |
+| invoice | `durable-invoice-outbox-events` | `InvoiceGenerationRequested` |
 | webhook | `durable-webhook-outbox-events` | `BookingCreatedEvent`, `BookingConfirmedEvent`, `BookingUpdatedEvent`, `BookingCompletedEvent`, `TaskCompletedEvent`, `PackagePriceChangedEvent`, `ClientCreatedEvent`, `ClientUpdatedEvent`, `ClientDeletedEvent` |
 
 Ops matrix (producers / consumers / inbox names): `docs/ops/OUTBOX_OPERATIONS.md` (repo root).
@@ -41,11 +42,13 @@ This doc is the source of truth for event topology, and CI verifies it via `scri
 
 ## Delivery Semantics (What Is Actually Guaranteed)
 
-### Durable path (outbox → BullMQ)
+### Durable path (outbox → relay → consumers)
 
 For event types behind the kill switches above (financial / notification / mail / webhook categories listed in `docs/ops/OUTBOX_OPERATIONS.md`):
 
-- Transport: PostgreSQL `outbox_events` written in the same transaction as the aggregate, relayed to BullMQ, consumed with `consumer_inbox` dedupe.
+- Transport: PostgreSQL `outbox_events` written in the same transaction as the aggregate, relayed every 10 seconds to BullMQ and consumed with `consumer_inbox` dedupe. With `ENABLE_BACKGROUND_JOBS=false` there is no queue and the relay runs the same consumers in process.
+- Failures: 5 attempts with exponential backoff, on enqueueing and in the worker alike; then the row is `DEAD_LETTER` and waits for a replay. One failing consumer does not stop the others, and a retry skips those that succeeded.
+- Retention: delivered rows are deleted after 30 days; `PENDING`, `DEAD_LETTER` and `FAILED` rows are kept. Purging a tenant deletes its outbox rows.
 - Durability: yes for enqueue after commit; crash-before-dispatch leaves recoverable `PENDING` rows.
 - Exactly-once for DB side effects via inbox; SMTP/webhooks remain at-least-once.
 - Financial category: `OutboxFinancialConsumer` applies payment/refund revenue metrics (CQRS `update-metrics` skips when durable financial ON).
@@ -62,7 +65,8 @@ For listeners not yet on the durable path (and when a category kill switch is **
 Notes on “publish-after-commit”:
 
 - Several workflows intentionally publish _after_ a `DataSource.transaction(...)` callback returns (e.g. booking confirm/cancel, booking update, task assign/complete).
-- This is a pattern, not a universal guarantee in the current codebase. Example: `WalletService` publishes `WalletBalanceUpdatedEvent` inside transaction-scoped methods (before the outer transaction commits).
+- `WalletService` balance mutations collect `WalletBalanceUpdatedEvent` via `DomainEventsCollector` during the open TX; `TenantScopedManager` (or booking cancel) drains and publishes **only after commit**. Rolled-back TXs discard collected events with no CQRS side effects.
+- Covered by: `src/common/utils/tenant-scoped-manager.spec.ts`, `src/modules/finance/application/wallet.service.spec.ts` (`publish-after-commit rollback semantics`).
 
 Notes on “idempotent handlers”:
 
@@ -111,6 +115,9 @@ Each entry lists the exact class name, publisher(s), and consumer(s) present in 
 - Consumed by:
   - `src/modules/analytics/infrastructure/update-metrics.handler.ts`
   - `src/modules/mail/infrastructure/booking-cancelled.handler.ts`
+- Payload amounts:
+  - `amountPaid`: what the studio still held when the booking was cancelled.
+  - `refundAmount`: what had **already** been refunded before that. Cancelling reverses the income in the ledger but does not pay anybody back, so this is not an announcement of a refund.
 
 `BookingRescheduledEvent`
 
@@ -221,7 +228,8 @@ Each entry lists the exact class name, publisher(s), and consumer(s) present in 
 `WalletBalanceUpdatedEvent`
 
 - Published by:
-  - `src/modules/finance/application/wallet.service.ts` (`addPendingCommission()`, `subtractPendingCommission()`, `moveToPayable()`, `resetPayableBalance()`)
+  - `src/modules/finance/application/wallet.service.ts` (collect during TX via `DomainEventsCollector`; publish after commit via `TenantScopedManager` / `publishDrainedEvents` / booking cancel drain)
+  - Methods: `addPendingCommission()`, `subtractPendingCommission()`, `moveToPayable()`, `addToPayableBalance()`, `resetPayableBalance()`, `batchPendingCommissionUpdates()`
 - Consumed by:
   - `src/modules/dashboard/infrastructure/wallet-balance-updated.handler.ts`
   - `src/modules/hr/infrastructure/wallet-balance-updated.handler.ts` (invalidates payroll/wallet cache keys)

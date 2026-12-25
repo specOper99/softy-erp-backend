@@ -93,7 +93,6 @@ export class CreateBookingDto {
 
   @ApiPropertyOptional({
     description: 'Admin-only: skip staff availability check and force the booking through',
-    default: false,
   })
   @IsBoolean()
   @IsOptional()
@@ -171,12 +170,27 @@ export class UpdateBookingDto {
   @IsUUID('4', { each: true })
   @IsOptional()
   processingTypeIds?: string[];
+
+  @ApiPropertyOptional({
+    description: 'Admin-only: skip staff availability check and save the new schedule anyway',
+  })
+  @IsBoolean()
+  @IsOptional()
+  skipAvailabilityCheck?: boolean;
 }
 
 export class ConfirmBookingDto {
   @ApiPropertyOptional({
     description: 'Admin-only: skip staff availability check and force confirmation',
-    default: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  skipAvailabilityCheck?: boolean;
+}
+
+export class RestoreBookingDto {
+  @ApiPropertyOptional({
+    description: 'Admin-only: skip staff availability check and force the restore',
   })
   @IsBoolean()
   @IsOptional()
@@ -196,7 +210,6 @@ export class RescheduleBookingDto {
 
   @ApiPropertyOptional({
     description: 'Admin-only: skip staff availability check and force the reschedule',
-    default: false,
   })
   @IsBoolean()
   @IsOptional()

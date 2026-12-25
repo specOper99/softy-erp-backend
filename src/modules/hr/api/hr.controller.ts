@@ -24,7 +24,7 @@ import {
 } from '@nestjs/swagger';
 import { ApiErrorResponses, CurrentUser, Roles } from '../../../common/decorators';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { RolesGuard } from '../../../common/guards';
 import { resolveRequestedUserIdScope } from '../../../common/helpers/field-staff-user-scope.helper';
 import { MfaRequired } from '../../auth/infrastructure/decorators/mfa-required.decorator';
@@ -38,6 +38,7 @@ import { Role } from '../../users/domain/enums/role.enum';
 import {
   AvailabilityQueryDto,
   AvailabilityWindowDto,
+  ConfirmManualBankTransferDto,
   CreateProfileDto,
   CreateStaffDto,
   CreateStaffResponseDto,
@@ -50,6 +51,7 @@ import {
   UpdateProfileDto,
 } from './dto';
 import { PayrollRun } from '../domain/entities/payroll-run.entity';
+import { Payout } from '../../finance/domain/entities/payout.entity';
 import { HrService } from '../application/hr.service';
 import { PayrollService } from '../application/payroll.service';
 
@@ -103,13 +105,12 @@ export class HrController {
   @ApiOperation({
     summary: 'Get all employee profiles with filtering (Offset Pagination - Deprecated)',
     description:
-      'Supports filtering by status, department, contract type, and search. Use /hr/profiles/cursor for better performance.',
+      'Supports filtering by department, contract type, and search. Use /hr/profiles/cursor for better performance.',
     deprecated: true,
   })
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiQuery({ name: 'search', required: false, type: String })
-  @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'department', required: false, type: String })
   @ApiQuery({ name: 'contractType', required: false, type: String })
   @ApiOkResponse({
@@ -126,12 +127,11 @@ export class HrController {
   @Roles(Role.ADMIN, Role.OPS_MANAGER)
   @ApiOperation({
     summary: 'Get all employee profiles with filtering (Cursor Pagination - Recommended)',
-    description: 'Supports filtering by status, department, contract type, and search with cursor pagination',
+    description: 'Supports filtering by department, contract type, and search with cursor pagination',
   })
   @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiQuery({ name: 'search', required: false, type: String })
-  @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'department', required: false, type: String })
   @ApiQuery({ name: 'contractType', required: false, type: String })
   @ApiOkResponse({
@@ -153,6 +153,14 @@ export class HrController {
   })
   findAllProfilesCursor(@Query() query: CursorPaginationDto) {
     return this.hrService.findAllProfilesCursor(query);
+  }
+
+  @Get('profiles/deleted')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'List recently soft-deleted HR profiles (admin trash)' })
+  @ApiOkResponse({ description: 'Soft-deleted profiles', type: ProfileResponseDto, isArray: true })
+  findDeletedProfiles() {
+    return this.hrService.findDeletedProfiles();
   }
 
   @Get('packages/:packageId/available-staff')
@@ -230,10 +238,19 @@ export class HrController {
   @Delete('profiles/:id')
   @Roles(Role.ADMIN)
   @MfaRequired()
-  @ApiOperation({ summary: 'Delete profile (Admin only)' })
-  @ApiResponse({ status: 200, description: 'Profile deleted successfully' })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.hrService.deleteProfile(id);
+  @ApiOperation({ summary: 'Soft-delete profile (Admin only; recoverable)' })
+  @ApiResponse({ status: 200, description: 'Profile soft-deleted successfully' })
+  remove(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: User) {
+    return this.hrService.deleteProfile(id, user.id);
+  }
+
+  @Post('profiles/:id/restore')
+  @Roles(Role.ADMIN)
+  @MfaRequired()
+  @ApiOperation({ summary: 'Restore a soft-deleted profile (Admin only)' })
+  @ApiResponse({ status: 200, description: 'Profile restored', type: ProfileResponseDto })
+  restoreProfile(@Param('id', ParseUUIDPipe) id: string) {
+    return this.hrService.restoreProfile(id);
   }
 
   @Post('payroll/run')
@@ -258,7 +275,7 @@ export class HrController {
     description: 'Use /hr/payroll/history/cursor for better performance with large datasets.',
   })
   @ApiOkResponse({ description: 'Return payroll history list', type: PayrollRun, isArray: true })
-  getPayrollHistory(@Query() query: PaginationDto = new PaginationDto()) {
+  getPayrollHistory(@Query() query: CombinedPaginationDto = new CombinedPaginationDto()) {
     return this.payrollService.getPayrollHistory(query);
   }
 
@@ -268,5 +285,31 @@ export class HrController {
   @ApiOkResponse({ description: 'Return payroll history list', type: PayrollRunCursorResponseDto })
   getPayrollHistoryCursor(@Query() query: CursorPaginationDto) {
     return this.payrollService.getPayrollHistoryCursor(query);
+  }
+
+  @Get('payroll/payouts/awaiting-transfer')
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary: 'List payouts awaiting manual bank transfer confirmation (Admin only)',
+    description:
+      'Returns ManualBankTransfer gateway intents in AWAITING_TRANSFER. Ops must confirm each with a bank reference.',
+  })
+  @ApiOkResponse({ description: 'Payouts awaiting transfer', type: Payout, isArray: true })
+  listAwaitingTransferPayouts() {
+    return this.payrollService.listAwaitingTransferPayouts();
+  }
+
+  @Post('payroll/payouts/:id/confirm-transfer')
+  @Roles(Role.ADMIN)
+  @MfaRequired()
+  @ApiOperation({
+    summary: 'Confirm manual bank transfer for a payout (Admin only)',
+    description:
+      'Marks an AWAITING_TRANSFER payout as COMPLETED after ops executes the bank transfer and records the bank reference.',
+  })
+  @ApiBody({ type: ConfirmManualBankTransferDto })
+  @ApiOkResponse({ description: 'Payout confirmed and completed', type: Payout })
+  confirmManualBankTransfer(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmManualBankTransferDto) {
+    return this.payrollService.confirmManualBankTransfer(id, dto.bankReference);
   }
 }

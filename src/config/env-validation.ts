@@ -234,15 +234,15 @@ class EnvironmentVariables {
   SEED_ADMIN_PASSWORD?: string;
 
   // Rate Limiting
-  // Defaults tuned for an ERP where a single page load triggers 10-20 parallel API requests.
-  // With multiple concurrent users on the same office IP, 50/100 was too restrictive.
+  // Signed-in traffic is counted per user and anonymous traffic per client IP.
+  // A single page load triggers 10-20 parallel API requests.
   @IsNumber()
   @IsOptional()
-  RATE_LIMIT_SOFT: number = 200;
+  RATE_LIMIT_SOFT: number = 600;
 
   @IsNumber()
   @IsOptional()
-  RATE_LIMIT_HARD: number = 500;
+  RATE_LIMIT_HARD: number = 1200;
 
   @IsNumber()
   @IsOptional()
@@ -250,11 +250,19 @@ class EnvironmentVariables {
 
   @IsNumber()
   @IsOptional()
-  RATE_LIMIT_BLOCK_SECONDS: number = 900;
+  RATE_LIMIT_BLOCK_SECONDS: number = 60;
 
   @IsNumber()
   @IsOptional()
   RATE_LIMIT_DELAY_MS: number = 500;
+
+  /**
+   * Shared with the web app's server (BFF). With it, the API trusts the client IP the BFF
+   * reports; without it, that header is ignored and every BFF visitor shares the BFF's IP.
+   */
+  @IsString()
+  @IsOptional()
+  BFF_SHARED_SECRET?: string;
 
   // Throttler (NestJS throttler module)
   @IsNumber()
@@ -361,7 +369,7 @@ export function validate(config: Record<string, unknown>) {
       // Create a more readable error summary
       const errorSummary = filteredErrors
         .map((e: ValidationError) => {
-          const constraints = Object.values(e.constraints || {}).join(', ');
+          const constraints = Object.values(e.constraints ?? {}).join(', ');
           return `${e.property}: ${constraints}`;
         })
         .join('; ');
@@ -377,6 +385,10 @@ export function validate(config: Record<string, unknown>) {
   // Enhanced security enforcement for production
   if (isProd) {
     resolveDatabaseConnectionConfig(validatedConfig as unknown as Record<string, unknown>);
+
+    if (validatedConfig.BFF_SHARED_SECRET && validatedConfig.BFF_SHARED_SECRET.length < 32) {
+      throw new RuntimeFailure('SECURITY: BFF_SHARED_SECRET must be at least 32 characters.');
+    }
 
     // Never allow disabling global rate limiting in production.
     if (validatedConfig.DISABLE_RATE_LIMITING === 'true') {

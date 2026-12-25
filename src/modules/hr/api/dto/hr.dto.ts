@@ -9,6 +9,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -17,6 +18,9 @@ import { PaginationMetaDto } from '../../../../common/dto/paginated-response.dto
 import { Role } from '../../../users/domain/enums/role.enum';
 import { PayrollRun } from '../../domain/entities/payroll-run.entity';
 import { ContractType } from '../../domain/enums/contract-type.enum';
+
+/** The most `profiles.base_salary`, a decimal(12,2) column, can hold. */
+const MAX_BASE_SALARY = 9_999_999_999.99;
 
 export class BaseProfileDto {
   @ApiPropertyOptional()
@@ -38,6 +42,7 @@ export class BaseProfileDto {
   @ApiProperty({ example: 2000.0 })
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
+  @Max(MAX_BASE_SALARY)
   baseSalary: number;
 
   @ApiPropertyOptional()

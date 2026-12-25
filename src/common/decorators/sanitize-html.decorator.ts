@@ -1,22 +1,8 @@
 import type { TransformFnParams } from 'class-transformer';
 import { Transform } from 'class-transformer';
-import sanitizeHtml from 'sanitize-html';
+import { toPlainText } from '../utils/plain-text.util';
 
-export interface SanitizeHtmlOptions {
-  allowedTags?: string[];
-  allowedAttributes?: Record<string, string[]>;
-}
-
-export function SanitizeHtml(options?: SanitizeHtmlOptions): PropertyDecorator {
-  return Transform(({ value }: TransformFnParams): unknown => {
-    if (typeof value !== 'string') {
-      return value;
-    }
-
-    return sanitizeHtml(value, {
-      allowedTags: options?.allowedTags || sanitizeHtml.defaults.allowedTags,
-      allowedAttributes: options?.allowedAttributes || sanitizeHtml.defaults.allowedAttributes,
-      disallowedTagsMode: 'discard',
-    });
-  });
+/** For plain text fields: HTML tags are removed, everything else is kept as typed. */
+export function SanitizeHtml(): PropertyDecorator {
+  return Transform(({ value }: TransformFnParams): unknown => (typeof value === 'string' ? toPlainText(value) : value));
 }

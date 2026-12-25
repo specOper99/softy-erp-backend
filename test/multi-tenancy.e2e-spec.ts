@@ -1,20 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
-
-// Mock ThrottlerGuard to always allow requests in tests
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('Multi-Tenancy Isolation E2E Tests', () => {
   let app: INestApplication;
@@ -35,35 +22,7 @@ describe('Multi-Tenancy Isolation E2E Tests', () => {
   let tenantB_Host: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
   });
 
   afterAll(async () => {
@@ -77,9 +36,6 @@ describe('Multi-Tenancy Isolation E2E Tests', () => {
       companyName: tenantA_Company,
     });
 
-    if (response.status !== 201) {
-      console.error('Register Tenant A Failed:', JSON.stringify(response.body, null, 2));
-    }
     expect(response.status).toBe(201);
 
     expect(response.body.data).toHaveProperty('accessToken');

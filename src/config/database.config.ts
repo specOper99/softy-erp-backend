@@ -1,5 +1,5 @@
 import { registerAs } from '@nestjs/config';
-import { join } from 'path';
+import { join } from 'node:path';
 import { RuntimeFailure } from '../common/errors/runtime-failure';
 import { parseEnvInt } from '../common/utils/env-int.util';
 import { getDatabaseConnectionConfig } from '../database/db-config';

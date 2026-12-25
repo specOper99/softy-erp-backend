@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsDateString, IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
 import { SanitizeHtml } from '../../../../common/decorators/sanitize-html.decorator';
 import { TaskAssigneeRole } from '../../domain/enums/task-assignee-role.enum';
 import { TaskStatus } from '../../domain/enums/task-status.enum';
@@ -8,6 +8,13 @@ export class AssignTaskDto {
   @ApiProperty({ description: 'User ID to assign the task to' })
   @IsUUID()
   userId: string;
+
+  @ApiPropertyOptional({
+    description: 'Assign even though the user already works on another confirmed booking at that time',
+  })
+  @IsOptional()
+  @IsBoolean()
+  skipAvailabilityCheck?: boolean;
 }
 
 export class AddTaskAssigneeDto {
@@ -25,6 +32,13 @@ export class AddTaskAssigneeDto {
   @IsNumber()
   @Min(0.01)
   commissionSnapshot?: number;
+
+  @ApiPropertyOptional({
+    description: 'Assign even though the user already works on another confirmed booking at that time',
+  })
+  @IsOptional()
+  @IsBoolean()
+  skipAvailabilityCheck?: boolean;
 }
 
 export class UpdateTaskAssigneeDto {

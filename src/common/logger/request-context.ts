@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from 'async_hooks';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 export interface RequestContext {
   correlationId: string;
@@ -6,6 +6,8 @@ export interface RequestContext {
   method?: string;
   path?: string;
   ip?: string;
+  /** Set while a platform operator acts as this studio user. */
+  impersonationSessionId?: string;
 }
 
 export const asyncLocalStorage = new AsyncLocalStorage<RequestContext>();

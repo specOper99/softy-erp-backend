@@ -1,8 +1,10 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
+import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { PasswordHashService } from '../../../common/services/password-hash.service';
 import type { User } from '../../users/domain/entities/user.entity';
 import { UsersService } from '../../users/application/users.service';
+import type { MfaProofDto } from '../api/dto';
 import { MfaService } from './mfa.service';
 
 jest.mock('qrcode', () => ({
@@ -36,6 +38,7 @@ jest.mock('otpauth', () => ({
 describe('MfaService', () => {
   let service: MfaService;
   let usersService: jest.Mocked<UsersService>;
+  const cache = new Map<string, unknown>();
 
   const mockUser = {
     id: 'user-1',
@@ -45,9 +48,11 @@ describe('MfaService', () => {
   } as User;
 
   beforeEach(async () => {
+    cache.clear();
     const mockUsersService = {
       updateMfaSecret: jest.fn(),
-      findByEmailWithMfaSecret: jest.fn(),
+      findByIdWithMfaSecret: jest.fn(),
+      validatePassword: jest.fn(),
       updateMfaRecoveryCodes: jest.fn(),
       findByIdWithRecoveryCodes: jest.fn(),
     };
@@ -68,6 +73,14 @@ describe('MfaService', () => {
           provide: PasswordHashService,
           useValue: mockPasswordHashService,
         },
+        {
+          provide: CacheUtilsService,
+          useValue: {
+            get: jest.fn(async (key: string) => cache.get(key)),
+            set: jest.fn(async (key: string, value: unknown) => void cache.set(key, value)),
+            del: jest.fn(async (key: string) => void cache.delete(key)),
+          },
+        },
       ],
     }).compile();
 
@@ -79,41 +92,64 @@ describe('MfaService', () => {
     expect(service).toBeDefined();
   });
 
-  describe('generateMfaSecret', () => {
-    it('should generate a secret and qr code', async () => {
+  const enabledUser = { ...mockUser, isMfaEnabled: true } as User;
+
+  describe('enrolment', () => {
+    it('keeps the new secret pending until a code confirms it', async () => {
       const result = await service.generateMfaSecret(mockUser);
-      expect(result).toHaveProperty('secret');
-      expect(result).toHaveProperty('qrCodeUrl');
-      expect(usersService.updateMfaSecret).toHaveBeenCalledWith(mockUser.id, expect.any(String), false);
+      expect(result).toEqual({ secret: 'MOCK_SECRET_BASE32', qrCodeUrl: expect.any(String) });
+      expect(usersService.updateMfaSecret).not.toHaveBeenCalled();
+
+      await expect(service.enableMfa(mockUser, '000000')).rejects.toThrow('auth.invalid_mfa_code');
+      expect(usersService.updateMfaSecret).not.toHaveBeenCalled();
+
+      await expect(service.enableMfa(mockUser, '123456')).resolves.toHaveLength(10);
+      expect(usersService.updateMfaSecret).toHaveBeenCalledWith(mockUser.id, 'MOCK_SECRET_BASE32', true);
+    });
+
+    it('asks to start over when no setup is pending', async () => {
+      await expect(service.enableMfa(mockUser, '123456')).rejects.toThrow('auth.mfa_setup_not_started');
+    });
+
+    it('finishes a setup that was started before secrets were kept pending', async () => {
+      usersService.findByIdWithMfaSecret.mockResolvedValue({ ...mockUser, mfaSecret: 'OLD_PENDING' } as User);
+      await service.enableMfa(mockUser, '123456');
+      expect(usersService.updateMfaSecret).toHaveBeenCalledWith(mockUser.id, 'OLD_PENDING', true);
     });
   });
 
-  describe('enableMfa', () => {
-    it('should enable MFA if code is valid', async () => {
-      const secret = 'MOCK_SECRET_BASE32';
-      const token = '123456';
-
-      usersService.findByEmailWithMfaSecret.mockResolvedValue({
-        ...mockUser,
-        mfaSecret: secret,
-      } as User);
-
-      const result = await service.enableMfa(mockUser, token);
-
-      expect(usersService.findByEmailWithMfaSecret).toHaveBeenCalledWith(mockUser.email, mockUser.tenantId);
-      expect(usersService.updateMfaSecret).toHaveBeenCalledWith(mockUser.id, secret, true);
-      expect(result).toHaveLength(10); // 10 recovery codes
+  describe.each<[string, (proof?: MfaProofDto) => Promise<unknown>]>([
+    ['new recovery codes', (proof) => service.regenerateRecoveryCodes(enabledUser, proof)],
+    ['re-enrol', (proof?: MfaProofDto) => service.generateMfaSecret(enabledUser, proof)],
+    ['disable', (proof?: MfaProofDto) => service.disableMfa(enabledUser, proof)],
+  ])('%s while MFA is on', (_name, act) => {
+    beforeEach(() => {
+      usersService.findByIdWithMfaSecret.mockResolvedValue({ ...enabledUser, mfaSecret: 'CURRENT' } as User);
+      usersService.validatePassword.mockImplementation(async (_user, password) => password === 'right');
     });
 
-    it('should throw BadRequest if code is invalid', async () => {
-      const secret = 'MOCK_SECRET_BASE32';
-      usersService.findByEmailWithMfaSecret.mockResolvedValue({
-        ...mockUser,
-        mfaSecret: secret,
-      } as User);
-
-      await expect(service.enableMfa(mockUser, '000000')).rejects.toThrow('auth.invalid_mfa_code');
+    it.each([
+      ['nothing', undefined, 'auth.mfa_proof_required'],
+      ['an empty body', {}, 'auth.mfa_proof_required'],
+      ['a wrong password', { password: 'wrong' }, 'auth.incorrect_password'],
+      ['a wrong code', { code: '000000' }, 'auth.invalid_mfa_code'],
+    ])('is refused with %s, as a 400 that does not end the session', async (_proof, proof, message) => {
+      await expect(act(proof)).rejects.toMatchObject({ message, status: 400 });
+      expect(usersService.updateMfaSecret).not.toHaveBeenCalled();
+      expect(usersService.updateMfaRecoveryCodes).not.toHaveBeenCalled();
+      expect(cache.size).toBe(0);
     });
+
+    it.each([[{ password: 'right' }], [{ code: '123456' }]])('is allowed with %j', async (proof) => {
+      await expect(act(proof)).resolves.not.toThrow();
+    });
+  });
+
+  it('disable clears the secret and the recovery codes', async () => {
+    usersService.findByIdWithMfaSecret.mockResolvedValue({ ...enabledUser, mfaSecret: 'CURRENT' } as User);
+    await service.disableMfa(enabledUser, { code: '123456' });
+    expect(usersService.updateMfaSecret).toHaveBeenCalledWith(mockUser.id, null, false);
+    expect(usersService.updateMfaRecoveryCodes).toHaveBeenCalledWith(mockUser.id, []);
   });
 
   describe('generateRecoveryCodes', () => {

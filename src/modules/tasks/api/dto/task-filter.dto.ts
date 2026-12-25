@@ -1,5 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsDateString, IsEnum, IsOptional, IsString, IsUUID } from 'class-validator';
+import { QueryBoolean } from '../../../../common/decorators/query-boolean.decorator';
 import { CombinedPaginationDto } from '../../../../common/dto/combined-pagination.dto';
 import { TaskStatus } from '../../domain/enums/task-status.enum';
 
@@ -13,6 +14,10 @@ export class TaskFilterDto extends CombinedPaginationDto {
   @IsOptional()
   @IsUUID()
   assignedUserId?: string;
+
+  @ApiPropertyOptional({ description: 'true: nobody is assigned yet; false: somebody is' })
+  @QueryBoolean()
+  unassigned?: boolean;
 
   @ApiPropertyOptional({ description: 'Filter by booking ID' })
   @IsOptional()

@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { Repository } from 'typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
+import { createTestDataSource } from '../../utils/create-test-datasource';
+import { resetDatabase } from '../../utils/reset-database';
 
 describe('BookingsRepository Integration Tests', () => {
   let dataSource: DataSource;
@@ -18,18 +20,7 @@ describe('BookingsRepository Integration Tests', () => {
   const tenant2 = randomUUID();
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     bookingRepository = dataSource.getRepository(Booking);
     clientRepository = dataSource.getRepository(Client);
@@ -38,14 +29,13 @@ describe('BookingsRepository Integration Tests', () => {
   });
 
   afterAll(async () => {
-    if (dataSource && dataSource.isInitialized) {
+    if (dataSource?.isInitialized) {
       await dataSource.destroy();
     }
   });
 
   beforeEach(async () => {
-    // Clean up tables before each test
-    await dataSource.query('TRUNCATE TABLE "tasks", "bookings", "service_packages", "clients" CASCADE');
+    await resetDatabase(dataSource, [tenant1, tenant2]);
   });
 
   describe('Multi-tenant Data Isolation', () => {
@@ -86,6 +76,7 @@ describe('BookingsRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -102,6 +93,7 @@ describe('BookingsRepository Integration Tests', () => {
         eventDate: new Date('2026-07-01'),
         totalPrice: 2000,
         subTotal: 2000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -152,6 +144,7 @@ describe('BookingsRepository Integration Tests', () => {
           eventDate: new Date('2026-06-01'),
           totalPrice: 2000,
           subTotal: 2000,
+          discountAmount: 0,
           taxRate: 0,
           taxAmount: 0,
           depositPercentage: 0,
@@ -188,6 +181,7 @@ describe('BookingsRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 5000,
         subTotal: 5000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -234,6 +228,7 @@ describe('BookingsRepository Integration Tests', () => {
           eventDate: new Date(`2026-0${(i % 9) + 1}-01`),
           totalPrice: 1000,
           subTotal: 1000,
+          discountAmount: 0,
           taxRate: 0,
           taxAmount: 0,
           depositPercentage: 0,
@@ -299,6 +294,7 @@ describe('BookingsRepository Integration Tests', () => {
           eventDate: new Date('2026-06-01'),
           totalPrice: 1000,
           subTotal: 1000,
+          discountAmount: 0,
           taxRate: 0,
           taxAmount: 0,
           depositPercentage: 0,
@@ -347,6 +343,7 @@ describe('BookingsRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,

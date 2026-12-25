@@ -14,7 +14,7 @@ import {
 } from '../../../../test/helpers/mock-factories';
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import { EmployeeWallet } from '../../finance/domain/entities/employee-wallet.entity';
-import { WalletService } from '../../finance/application/wallet.service';
+import { WALLET_PORT } from '../../finance/application/ports/wallet.port';
 import { UsersService } from '../../users/application/users.service';
 import type { CreateProfileDto } from '../api/dto/hr.dto';
 import type { Profile } from '../domain/entities/profile.entity';
@@ -24,6 +24,8 @@ import { HrService } from './hr.service';
 describe('HrService - Comprehensive Tests', () => {
   let service: HrService;
   let mockProfileRepository: MockRepository<Profile>;
+  let findOneWithDeleted: jest.Mock;
+  let restoreRow: jest.Mock;
   let mockWalletRepository: MockRepository<EmployeeWallet>;
 
   const mockProfile = createMockProfile({
@@ -81,6 +83,7 @@ describe('HrService - Comprehensive Tests', () => {
   const mockDataSource = {
     createQueryRunner: jest.fn().mockReturnValue(mockQueryRunner),
     query: jest.fn().mockResolvedValue([]),
+    manager: { query: jest.fn().mockResolvedValue([{ timezone: 'UTC' }]) },
     getRepository: jest.fn().mockImplementation(() => {
       return {
         create: jest.fn(),
@@ -103,6 +106,9 @@ describe('HrService - Comprehensive Tests', () => {
     // Yes, createMockRepository has remove, delete. Not softRemove.
     // So we add it.
     mockProfileRepository.softRemove = jest.fn().mockResolvedValue(mockProfile);
+    findOneWithDeleted = jest.fn().mockResolvedValue(null);
+    restoreRow = jest.fn().mockResolvedValue({ affected: 1 });
+    Object.assign(mockProfileRepository, { findOneWithDeleted, restore: restoreRow });
 
     mockWalletRepository = createMockRepository();
     mockWalletRepository.findOne.mockResolvedValue(mockWallet);
@@ -118,7 +124,7 @@ describe('HrService - Comprehensive Tests', () => {
           provide: getRepositoryToken(EmployeeWallet),
           useValue: mockWalletRepository,
         },
-        { provide: WalletService, useValue: mockWalletService },
+        { provide: WALLET_PORT, useValue: mockWalletService },
         { provide: AuditPublisher, useValue: mockAuditService },
         { provide: DataSource, useValue: mockDataSource },
         { provide: UsersService, useValue: mockUsersService },
@@ -319,6 +325,23 @@ describe('HrService - Comprehensive Tests', () => {
       expect(mockProfileRepository.save).toHaveBeenCalled();
     });
 
+    it.each([
+      ['the salary', { baseSalary: 900 }],
+      ['the bank account', { bankAccount: 'IQ98-NEW' }],
+      ['a cleared job title', { jobTitle: '' }],
+    ])('leaves a trace of a change of %s', async (_what, change) => {
+      await service.updateProfile('profile-uuid-123', change);
+      expect(mockProfileRepository.save).toHaveBeenCalledWith(expect.objectContaining(change));
+      expect(mockAuditService.log).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'UPDATE', entityName: 'Profile', newValues: change }),
+      );
+    });
+
+    it('writes no audit entry when nothing was sent', async () => {
+      await service.updateProfile('profile-uuid-123', {});
+      expect(mockAuditService.log).not.toHaveBeenCalled();
+    });
+
     it('should throw NotFoundException for non-existent profile', async () => {
       await expect(service.updateProfile('invalid-id', { firstName: 'Test' })).rejects.toThrow(NotFoundException);
     });
@@ -326,9 +349,9 @@ describe('HrService - Comprehensive Tests', () => {
 
   // ============ DELETE PROFILE TESTS ============
   describe('deleteProfile', () => {
-    it('should delete existing profile', async () => {
+    it('should soft-delete existing profile', async () => {
       await service.deleteProfile('profile-uuid-123');
-      expect(mockProfileRepository.remove).toHaveBeenCalled();
+      expect(mockProfileRepository.softRemove).toHaveBeenCalled();
     });
 
     it('should throw NotFoundException for non-existent profile', async () => {
@@ -418,6 +441,53 @@ describe('HrService - Comprehensive Tests', () => {
       });
       expect(second?.start.getTime()).toBeGreaterThan(0);
       expect((second?.end.getTime() ?? 0) - (second?.start.getTime() ?? 0)).toBe(90 * 60 * 1000);
+    });
+
+    it('reads the start time on the clock of the studio', async () => {
+      mockDataSource.manager.query.mockResolvedValueOnce([{ timezone: 'Asia/Baghdad' }]);
+      mockDataSource.query.mockResolvedValueOnce([
+        {
+          user_id: 'user-1',
+          booking_id: 'booking-1',
+          package_id: 'package-1',
+          event_date: '2026-04-10T06:30:00.000Z',
+          start_time: '09:30',
+          duration_minutes: 60,
+        },
+      ]);
+
+      const [window] = await service.getAvailabilityWindows({
+        start: '2026-04-01T00:00:00.000Z',
+        end: '2026-04-30T23:59:59.999Z',
+      });
+
+      expect(window?.start.toISOString()).toBe('2026-04-10T06:30:00.000Z');
+      expect(window?.end.toISOString()).toBe('2026-04-10T07:30:00.000Z');
+    });
+  });
+
+  describe('restoreProfile', () => {
+    const deleted = { id: 'old-profile', userId: 'user-1', deletedAt: new Date() };
+
+    it('refuses when the user has another active profile', async () => {
+      findOneWithDeleted.mockResolvedValueOnce({ ...deleted });
+      mockProfileRepository.findOne.mockResolvedValueOnce({ id: 'new-profile', userId: 'user-1' });
+
+      await expect(service.restoreProfile('old-profile')).rejects.toMatchObject({
+        status: 409,
+        message: 'hr.profile_restore_conflict',
+      });
+      expect(restoreRow).not.toHaveBeenCalled();
+    });
+
+    it('refuses when another profile was created since the check', async () => {
+      findOneWithDeleted.mockResolvedValueOnce({ ...deleted });
+      mockProfileRepository.findOne.mockResolvedValueOnce(null);
+      restoreRow.mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key'), { code: '23505', driverError: { code: '23505' } }),
+      );
+
+      await expect(service.restoreProfile('old-profile')).rejects.toMatchObject({ status: 409 });
     });
   });
 });

@@ -52,66 +52,59 @@ describe('MetricsService', () => {
   });
 
   describe('isMetricsRequestAuthorized', () => {
-    it('should return true when no token required in non-prod', () => {
-      process.env.NODE_ENV = 'development';
-      process.env.METRICS_ALLOW_ANON = 'true';
-      delete process.env.METRICS_TOKEN;
+    it.each([
+      {
+        name: 'no token required in non-prod',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'true', METRICS_TOKEN: undefined },
+        authHeader: undefined as string | undefined,
+        expected: true,
+      },
+      {
+        name: 'no token required in production',
+        env: { NODE_ENV: 'production', METRICS_ALLOW_ANON: 'true', METRICS_TOKEN: undefined },
+        authHeader: undefined as string | undefined,
+        expected: false,
+      },
+      {
+        name: 'no token and anonymous metrics disabled',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'false', METRICS_TOKEN: undefined },
+        authHeader: undefined as string | undefined,
+        expected: false,
+      },
+      {
+        name: 'valid token provided',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'false', METRICS_TOKEN: 'test-metrics-token' },
+        authHeader: 'Bearer test-metrics-token',
+        expected: true,
+      },
+      {
+        name: 'invalid token provided',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'false', METRICS_TOKEN: 'test-metrics-token' },
+        authHeader: 'Bearer wrong-token',
+        expected: false,
+      },
+      {
+        name: 'no auth header and token required',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'false', METRICS_TOKEN: 'test-metrics-token' },
+        authHeader: undefined as string | undefined,
+        expected: false,
+      },
+      {
+        name: 'auth header is not a string',
+        env: { NODE_ENV: 'development', METRICS_ALLOW_ANON: 'false', METRICS_TOKEN: 'test-metrics-token' },
+        authHeader: undefined as string | undefined,
+        expected: false,
+      },
+    ])('should return $expected when $name', ({ env, authHeader, expected }) => {
+      process.env.NODE_ENV = env.NODE_ENV;
+      process.env.METRICS_ALLOW_ANON = env.METRICS_ALLOW_ANON;
+      if (env.METRICS_TOKEN === undefined) {
+        delete process.env.METRICS_TOKEN;
+      } else {
+        process.env.METRICS_TOKEN = env.METRICS_TOKEN;
+      }
 
-      const result = service.isMetricsRequestAuthorized();
-
-      expect(result).toBe(true);
-    });
-
-    it('should return false when no token required in production', () => {
-      process.env.NODE_ENV = 'production';
-      process.env.METRICS_ALLOW_ANON = 'true';
-      delete process.env.METRICS_TOKEN;
-
-      const result = service.isMetricsRequestAuthorized();
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false when no token and anonymous metrics disabled', () => {
-      process.env.NODE_ENV = 'development';
-      process.env.METRICS_ALLOW_ANON = 'false';
-      delete process.env.METRICS_TOKEN;
-
-      const result = service.isMetricsRequestAuthorized();
-
-      expect(result).toBe(false);
-    });
-
-    it('should return true when valid token provided', () => {
-      process.env.METRICS_TOKEN = 'test-metrics-token';
-
-      const result = service.isMetricsRequestAuthorized('Bearer test-metrics-token');
-
-      expect(result).toBe(true);
-    });
-
-    it('should return false when invalid token provided', () => {
-      process.env.METRICS_TOKEN = 'test-metrics-token';
-
-      const result = service.isMetricsRequestAuthorized('Bearer wrong-token');
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false when no auth header and token required', () => {
-      process.env.METRICS_TOKEN = 'test-metrics-token';
-
-      const result = service.isMetricsRequestAuthorized();
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false when auth header is not a string', () => {
-      process.env.METRICS_TOKEN = 'test-metrics-token';
-
-      const result = service.isMetricsRequestAuthorized(undefined);
-
-      expect(result).toBe(false);
+      expect(service.isMetricsRequestAuthorized(authHeader)).toBe(expected);
     });
   });
 
@@ -140,6 +133,27 @@ describe('MetricsService', () => {
       const result = service.shouldHideMetricsInProduction();
 
       expect(result).toBe(false);
+    });
+  });
+
+  describe('setOutboxPendingStats / setDbPoolStats', () => {
+    it('sets outbox pending gauges', () => {
+      service.setOutboxPendingStats(12, 45.5);
+      expect(service.outboxPendingGauge.set).toHaveBeenCalledWith(12);
+      expect(service.outboxPendingAgeP95Seconds.set).toHaveBeenCalledWith(45.5);
+    });
+
+    it('clamps negative outbox values', () => {
+      service.setOutboxPendingStats(-1, -2);
+      expect(service.outboxPendingGauge.set).toHaveBeenCalledWith(0);
+      expect(service.outboxPendingAgeP95Seconds.set).toHaveBeenCalledWith(0);
+    });
+
+    it('sets db pool gauges', () => {
+      service.setDbPoolStats(3, 20, 10);
+      expect(service.dbPoolWaiting.set).toHaveBeenCalledWith(3);
+      expect(service.dbPoolTotal.set).toHaveBeenCalledWith(20);
+      expect(service.dbPoolIdle.set).toHaveBeenCalledWith(10);
     });
   });
 });

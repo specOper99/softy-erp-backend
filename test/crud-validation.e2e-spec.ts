@@ -1,20 +1,8 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { seedTestDatabase } from './utils/seed-data';
-
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('CRUD Validation E2E', () => {
   let app: INestApplication;
@@ -22,37 +10,7 @@ describe('CRUD Validation E2E', () => {
   let tenantHost: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queueBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        queueTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        queuePayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queueNewDeviceLogin: jest.fn().mockResolvedValue(undefined),
-        queueSuspiciousActivity: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     const dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
@@ -87,31 +45,21 @@ describe('CRUD Validation E2E', () => {
     expect(res.body.errors).toBeDefined();
   });
 
-  it('should return 409 Conflict on duplicate unique fields (email), not 500', async () => {
-    // 1. Create a valid client
-    const email = `duplicate${Date.now()}@test.com`;
-    await request(app.getHttpServer())
-      .post('/api/v1/clients')
-      .set('Host', tenantHost)
-      .set('Authorization', `Bearer ${accessToken}`)
-      .send({
-        name: 'First User',
-        email,
-      })
-      .expect(201);
+  it('should return 409 Conflict on duplicate unique fields (category name), not 500', async () => {
+    const create = () =>
+      request(app.getHttpServer())
+        .post('/api/v1/finance/categories')
+        .set('Host', tenantHost)
+        .set('Authorization', `Bearer ${accessToken}`)
+        .send({ name: 'Drone hire', applicableType: 'EXPENSE' });
 
-    // 2. Try to create another client with the same email
-    const res = await request(app.getHttpServer())
-      .post('/api/v1/clients')
-      .set('Host', tenantHost)
-      .set('Authorization', `Bearer ${accessToken}`)
-      .send({
-        name: 'Second User',
-        email, // duplicate
-      });
+    // At once, so that some of them get past the service's own check and meet the unique index.
+    const responses = await Promise.all(Array.from({ length: 5 }, () => create()));
+    expect(responses.map(({ status }) => status).sort()).toEqual([201, 409, 409, 409, 409]);
 
+    const res = await create();
     expect(res.status).toBe(409);
     expect(res.body.statusCode).toBe(409);
-    expect(res.body.code).toBe('database.conflict');
+    expect(res.body.code).toBe('finance.category_name_already_exists');
   });
 });

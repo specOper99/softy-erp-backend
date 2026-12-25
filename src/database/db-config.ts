@@ -35,7 +35,7 @@ function getEnvText(env: EnvLike, key: string): string | undefined {
 }
 
 function parsePort(rawPort: string | undefined, sourceName = 'DB_PORT'): number {
-  const port = parseInt(rawPort || '5432', 10);
+  const port = Number.parseInt(rawPort || '5432', 10);
 
   // Validate port is a legal TCP port number — NaN or out-of-range values cause
   // cryptic downstream errors rather than a clear startup failure.

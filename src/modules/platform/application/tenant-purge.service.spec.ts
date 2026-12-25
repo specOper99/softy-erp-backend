@@ -29,7 +29,11 @@ describe('TenantPurgeService', () => {
 
     expect(manager.query).toHaveBeenCalled();
     expect(manager.delete).toHaveBeenCalledWith(Tenant, { id: 'tenant-1' });
-    const firstTableCall = manager.query.mock.calls[0]?.[0] as string;
-    expect(firstTableCall).toContain('time_entries');
+    const deletes = manager.query.mock.calls
+      .map(([sql]) => /^DELETE FROM "?(\w+)"?/.exec(sql as string)?.[1])
+      .filter((table) => table !== undefined);
+    expect(deletes.indexOf('time_entries')).toBeLessThan(deletes.indexOf('tasks'));
+    expect(deletes.indexOf('purchase_invoices')).toBeLessThan(deletes.indexOf('transactions'));
+    expect(deletes.at(-1)).toBe('users');
   });
 });

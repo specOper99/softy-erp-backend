@@ -58,6 +58,8 @@ services:
       COMPANY_NAME: ${COMPANY_NAME:-Softy}
       COMPANY_URL: ${COMPANY_URL:-}
       TRUST_PROXY: 'true'
+      # Same value as in the frontend (32+ characters), so the API sees each visitor's own IP address.
+      BFF_SHARED_SECRET: ${BFF_SHARED_SECRET:-}
       CORS_ORIGINS: ${CORS_ORIGINS}
       # --- Telemetry off unless you deploy a collector ---
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
@@ -72,7 +74,8 @@ services:
       MAIL_FROM_NAME: ${MAIL_FROM_NAME:-}
       MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-}
       # Payroll bank gateway: production defaults to disabled (no mock money movement).
-      # Set a real PAYOUT_GATEWAY implementation before enabling payroll payouts.
+      # Prod-capable v1: PAYOUT_GATEWAY=manual-bank (ops confirms transfer + bank ref).
+      # Never set PAYOUT_GATEWAY=mock in production.
       PAYOUT_GATEWAY: ${PAYOUT_GATEWAY:-disabled}
       # Dockerfile Application: set true so entrypoint migrates before Nest (1 replica).
       RUN_MIGRATIONS_ON_BOOT: ${RUN_MIGRATIONS_ON_BOOT:-false}
@@ -80,6 +83,7 @@ services:
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
       SEED_STAFF_PASSWORD: ${SEED_STAFF_PASSWORD:-}
       SEED_OPS_PASSWORD: ${SEED_OPS_PASSWORD:-}
+      SEED_PLATFORM_ADMIN_PASSWORD: ${SEED_PLATFORM_ADMIN_PASSWORD:-}
       SEED_TENANT_NAME: ${SEED_TENANT_NAME:-Default Organization}
       SEED_TENANT_SLUG: ${SEED_TENANT_SLUG:-default-org}
       SEED_EMAIL_DOMAIN: ${SEED_EMAIL_DOMAIN:-soft-y.org}

@@ -3,16 +3,32 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as crypto from 'node:crypto';
-import { LessThan, MoreThan, Not, Repository } from 'typeorm';
+import { EntityManager, LessThan, MoreThan, Not, Repository } from 'typeorm';
+import { RuntimeFailure } from '../../../common/errors/runtime-failure';
 import { User } from '../../users/domain/entities/user.entity';
 import { TokensDto } from '../api/dto';
 import { RefreshToken } from '../domain/entities/refresh-token.entity';
+import {
+  hashRefreshToken,
+  revokeRefreshTokenFamily,
+  rotateRefreshToken,
+  type RotationResult,
+} from './refresh-token-rotation';
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const REMEMBER_ME_DAYS = 30;
+const REMEMBER_ME_TOKEN_LIFETIME_MARGIN_MS = 12 * 60 * 60 * 1000;
 
 export interface TokenPayload {
   sub: string;
   email: string;
   role: string;
   tenantId: string;
+  /** The refresh-token row behind this token, so the session list can mark the current one. */
+  sid?: string;
+  /** Set only on tokens a platform admin uses to act as this user. */
+  impersonatedBy?: string;
+  impersonationSessionId?: string;
 }
 
 export interface RequestContext {
@@ -42,21 +58,9 @@ export class TokenService {
     rememberMe?: boolean,
     onNewDevice?: (userId: string, userAgent: string, ipAddress?: string, userEmail?: string) => void,
   ): Promise<TokensDto> {
-    const payload: TokenPayload = {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-      tenantId: user.tenantId,
-    };
-
-    const accessToken = this.jwtService.sign(payload, {
-      expiresIn: this.accessTokenExpiresIn,
-      audience: user.tenantId,
-    });
-
     const refreshToken = this.generateRefreshToken();
-
-    await this.storeRefreshToken(user.id, refreshToken, context, rememberMe, onNewDevice, user.email);
+    const session = await this.storeRefreshToken(user.id, refreshToken, context, rememberMe, onNewDevice, user.email);
+    const accessToken = this.signAccessToken(user, session.id);
 
     return {
       accessToken,
@@ -65,12 +69,62 @@ export class TokenService {
     };
   }
 
+  signAccessToken(user: User, sessionId?: string): string {
+    const payload: TokenPayload = {
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+      tenantId: user.tenantId,
+      sid: sessionId,
+    };
+    return this.jwtService.sign(payload, {
+      expiresIn: this.accessTokenExpiresIn,
+      audience: user.tenantId,
+    });
+  }
+
+  /** Exchanges a refresh token for its successor. Call inside a transaction. */
+  async rotateRefreshToken(
+    manager: EntityManager,
+    refreshToken: string,
+    context?: RequestContext,
+  ): Promise<RotationResult<RefreshToken>> {
+    return rotateRefreshToken(manager, RefreshToken, refreshToken, this.getRotationKey(), (previous) => ({
+      expiresAt: this.getRefreshTokenExpiry(this.isRememberMe(previous)),
+      userAgent: context?.userAgent?.substring(0, 200) || previous.userAgent,
+      ipAddress: context?.ipAddress || previous.ipAddress,
+    }));
+  }
+
+  /** Durable on its own: must not share the transaction of the refused refresh. */
+  async revokeTokenFamily(refreshToken: string, userId: string): Promise<number> {
+    return revokeRefreshTokenFamily(this.refreshTokenRepository, refreshToken, this.getRotationKey(), userId);
+  }
+
+  private getRotationKey(): string {
+    const key =
+      this.configService.get<string>('auth.jwtPrivateKey') || this.configService.get<string>('auth.jwtSecret');
+    if (!key) throw new RuntimeFailure('A JWT signing key is required to rotate refresh tokens');
+    return key;
+  }
+
+  private getRefreshTokenExpiry(rememberMe?: boolean): Date {
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + (rememberMe ? REMEMBER_ME_DAYS : this.refreshTokenExpiresIn));
+    return expiresAt;
+  }
+
+  private isRememberMe(token: RefreshToken): boolean {
+    const lifetimeMs = token.expiresAt.getTime() - token.createdAt.getTime();
+    return lifetimeMs > this.refreshTokenExpiresIn * ONE_DAY_MS + REMEMBER_ME_TOKEN_LIFETIME_MARGIN_MS;
+  }
+
   generateRefreshToken(): string {
     return crypto.randomBytes(64).toString('base64url');
   }
 
   hashToken(token: string): string {
-    return crypto.createHash('sha256').update(token).digest('hex');
+    return hashRefreshToken(token);
   }
 
   async storeRefreshToken(
@@ -82,9 +136,7 @@ export class TokenService {
     userEmail?: string,
   ): Promise<RefreshToken> {
     const tokenHash = this.hashToken(token);
-    const expiresAt = new Date();
-    const durationDays = rememberMe ? 30 : this.refreshTokenExpiresIn;
-    expiresAt.setDate(expiresAt.getDate() + durationDays);
+    const expiresAt = this.getRefreshTokenExpiry(rememberMe);
 
     if (context?.userAgent && onNewDevice) {
       onNewDevice(userId, context.userAgent, context.ipAddress, userEmail);

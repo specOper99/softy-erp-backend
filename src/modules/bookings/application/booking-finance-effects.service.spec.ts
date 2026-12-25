@@ -57,6 +57,36 @@ describe('BookingFinanceEffectsService', () => {
   });
 
   describe('applyCancelReversal', () => {
+    it.each([
+      [
+        'sums money exactly',
+        [
+          { type: TransactionType.INCOME, amount: 100.1 },
+          { type: TransactionType.INCOME, amount: 200.2 },
+        ],
+        -300.3,
+      ],
+      [
+        'ignores a voided payment and the entry that reversed it',
+        [
+          { id: 'wrong', type: TransactionType.INCOME, amount: 100, voidedAt: new Date() },
+          { type: TransactionType.INCOME, amount: -100, reversalOfId: 'wrong', category: 'Reversal' },
+          { type: TransactionType.INCOME, amount: 80 },
+        ],
+        -80,
+      ],
+    ])('%s', async (_name, transactions, amount) => {
+      const manager = { find: jest.fn().mockResolvedValue(transactions) };
+      financeService.createTransactionWithManager.mockResolvedValue({ id: 'rev-1' });
+
+      await service.applyCancelReversal(manager as never, 'tenant-1', { id: 'b1' } as never);
+
+      expect(financeService.createTransactionWithManager).toHaveBeenCalledWith(
+        manager,
+        expect.objectContaining({ amount }),
+      );
+    });
+
     it('nets INCOME minus REFUND for reversal amount', async () => {
       const manager = {
         find: jest.fn().mockResolvedValue([

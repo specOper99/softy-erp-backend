@@ -75,11 +75,21 @@
     "1772100000000-AddRoleToPackageItems.ts",
     "1772200000000-AddVenueCostToBookings.ts",
     "1772300000000-AuditLogEntityIdNullableAndSequenceUnique.ts",
-    "1772400000000-AuditLogDropCompositePkAndIndexCreatedAt.ts"
+    "1772400000000-AuditLogDropCompositePkAndIndexCreatedAt.ts",
+    "1772500000000-AddMissingEnumValues.ts",
+    "1772600000000-FixBookingStatusCheck.ts",
+    "1772700000000-ConvertRemainingVarcharEnums.ts",
+    "1772800000000-AddTenantDeletionDueIndex.ts",
+    "1772900000000-ExtendOutboxEventsForDurableRelay.ts",
+    "1772910000000-EnablePgStatStatements.ts",
+    "1773000000000-AddTasksCursorPaginationIndex.ts",
+    "1773100000000-AddBookingCompletedNotificationType.ts",
+    "1773200000000-AddTransactionIdempotencyKey.ts"
   ],
   "grandfatheredFileClassTimestampMismatches": {
     "1767600000002-AddUserPreferences.ts": "AddUserPreferences1735936000000",
     "1767600000003-CreateInvoicesTable.ts": "CreateInvoicesTable1735940000000",
-    "1767600000004-AddEmailTemplates.ts": "AddEmailTemplates1735990000000"
+    "1767600000004-AddEmailTemplates.ts": "AddEmailTemplates1735990000000",
+    "20260611000000-AddSkipStaffCheckToServicePackages.ts": "AddSkipStaffCheckToServicePackages1718064000000"
   }
 }

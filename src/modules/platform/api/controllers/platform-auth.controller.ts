@@ -1,8 +1,9 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Ip, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { minutes, SkipThrottle, Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { minutes, SkipThrottle, Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { CurrentUser } from '../../../../common/decorators';
+import { AuthThrottlerGuard } from '../../../../common/guards/auth-throttler.guard';
 import { SkipTenant } from '../../../tenants/infrastructure/decorators/skip-tenant.decorator';
 import {
   PlatformAuthResponseDto,
@@ -16,7 +17,7 @@ import { PlatformAuthService } from '../../application/platform-auth.service';
 
 @ApiTags('Platform Auth')
 @Controller('platform/auth')
-@UseGuards(ThrottlerGuard)
+@UseGuards(AuthThrottlerGuard)
 @SkipThrottle({ short: true, medium: true, long: true })
 @SkipTenant()
 export class PlatformAuthController {
@@ -38,7 +39,7 @@ export class PlatformAuthController {
 
   @Post('refresh')
   @SkipTenant()
-  @Throttle({ default: { limit: 10, ttl: minutes(1) } })
+  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh platform access token' })
   @ApiBody({ type: PlatformRefreshDto })

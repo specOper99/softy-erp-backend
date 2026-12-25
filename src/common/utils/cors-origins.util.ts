@@ -7,9 +7,9 @@ export function getCorsOriginAllowlist(params: {
   requiresOrigins: boolean;
   devFallback: string[];
 }): ReadonlySet<string> {
-  const raw = params.raw?.trim();
+  const raw = params.raw?.trim() ?? '';
   const candidates =
-    raw && raw.length > 0
+    raw.length > 0
       ? raw
           .split(',')
           .map((o) => o.trim())
@@ -18,7 +18,14 @@ export function getCorsOriginAllowlist(params: {
 
   // Only apply the dev fallback when origins are not required; otherwise leave the
   // list empty so the missing-origins guard below fires for staging environments too.
-  const inputs = candidates.length > 0 ? candidates : params.requiresOrigins ? [] : params.devFallback;
+  let inputs: string[];
+  if (candidates.length > 0) {
+    inputs = candidates;
+  } else if (params.requiresOrigins) {
+    inputs = [];
+  } else {
+    inputs = params.devFallback;
+  }
   if (params.requiresOrigins && inputs.length === 0) {
     throw new RuntimeFailure(
       'SECURITY: CORS_ORIGINS must be configured in staging/production environments. ' +

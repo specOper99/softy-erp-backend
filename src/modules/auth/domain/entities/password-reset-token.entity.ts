@@ -1,5 +1,2 @@
-import { Entity } from 'typeorm';
-import { BaseTokenEntity } from './base-token.entity';
-
-@Entity('password_reset_tokens')
-export class PasswordResetToken extends BaseTokenEntity {}
+/** @deprecated Import from infrastructure/persistence — domain re-export shim. */
+export { PasswordResetToken } from '../../infrastructure/persistence/password-reset-token.entity';

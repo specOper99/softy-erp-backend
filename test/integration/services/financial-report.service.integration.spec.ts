@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Repository } from 'typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { TenantContextService } from '../../../src/common/services/tenant-context.service';
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
+import { BookingRepository } from '../../../src/modules/bookings/infrastructure/booking.repository';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
@@ -14,7 +15,9 @@ import { DepartmentBudgetRepository } from '../../../src/modules/finance/infrast
 import { PurchaseInvoiceRepository } from '../../../src/modules/finance/infrastructure/purchase-invoice.repository';
 import { TransactionRepository } from '../../../src/modules/finance/infrastructure/transaction.repository';
 import { FinancialReportService } from '../../../src/modules/finance/application/financial-report.service';
-import { Tenant } from '../../../src/modules/tenants/entities/tenant.entity';
+import type { TenantsService } from '../../../src/modules/tenants/application/tenants.service';
+import { Tenant } from '../../../src/modules/tenants/domain/entities/tenant.entity';
+import { createTestDataSource } from '../../utils/create-test-datasource';
 
 class InMemoryCacheUtilsStub {
   private readonly store = new Map<string, unknown>();
@@ -70,6 +73,7 @@ describe('FinancialReportService Integration Tests', () => {
       status: BookingStatus.CONFIRMED,
       totalPrice: 2000,
       subTotal: 2000,
+      discountAmount: 0,
       taxRate: 0,
       taxAmount: 0,
       depositPercentage: 0,
@@ -81,19 +85,7 @@ describe('FinancialReportService Integration Tests', () => {
   };
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     tenantRepository = dataSource.getRepository(Tenant);
     clientRepository = dataSource.getRepository(Client);
@@ -107,6 +99,8 @@ describe('FinancialReportService Integration Tests', () => {
       new DepartmentBudgetRepository(dataSource.getRepository(DepartmentBudget)),
       new PurchaseInvoiceRepository(dataSource.getRepository(PurchaseInvoice)),
       cacheUtilsStub as never,
+      new BookingRepository(bookingRepository),
+      { findOne: (id: string) => tenantRepository.findOneByOrFail({ id }) } as unknown as TenantsService,
     );
   });
 

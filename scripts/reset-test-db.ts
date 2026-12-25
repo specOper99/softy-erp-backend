@@ -1,6 +1,6 @@
 import * as dotenv from 'dotenv';
 import * as path from 'node:path';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 
 async function resetTestDb() {
   console.log('Resetting TEST database schema...');

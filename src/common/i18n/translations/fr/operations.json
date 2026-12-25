@@ -6,5 +6,5 @@
   "notification_not_found": "Notification non trouvée",
   "notification_read_all": "Toutes les notifications ont été marquées comme lues",
   "consent_not_found": "Consentement non trouvé",
-  "request_processing": "Une demande avec cette clé d'idempotence est actuellement en traitement"
+  "request_processing": "Cette demande est déjà en cours de traitement. Patientez un instant, puis actualisez la page pour voir le résultat"
 }

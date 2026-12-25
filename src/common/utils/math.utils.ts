@@ -32,7 +32,7 @@ export class MathUtils {
       allowNegative?: boolean;
     },
   ): number {
-    const { min = MIN_FINANCIAL_VALUE, max = MAX_FINANCIAL_VALUE, allowNegative = true } = options || {};
+    const { min = MIN_FINANCIAL_VALUE, max = MAX_FINANCIAL_VALUE, allowNegative = true } = options ?? {};
 
     // Handle null/undefined/empty
     if (value === null || value === undefined || value === '') {
@@ -40,7 +40,7 @@ export class MathUtils {
     }
 
     // If already a number, validate it
-    const numValue = typeof value === 'number' ? value : parseFloat(String(value));
+    const numValue = typeof value === 'number' ? value : Number.parseFloat(String(value));
 
     // Handle NaN
     if (Number.isNaN(numValue)) {

@@ -26,6 +26,8 @@ export const SENSITIVE_KEYS = [
   'cvv',
   'accountNumber',
   'account_number',
+  'bankAccount',
+  'bank_account',
   'routingNumber',
   'routing_number',
   'dob',

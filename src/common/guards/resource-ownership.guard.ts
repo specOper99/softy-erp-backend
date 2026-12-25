@@ -74,26 +74,46 @@ export class ResourceOwnershipGuard implements CanActivate {
 
     const legacyDecision = await this.evaluateLegacyDecision(user, resourceId, config);
     const caslDecision = await this.evaluateCaslDecision(user, resourceId, config, legacyDecision);
+    this.recordShadowDisagreement(user, resourceId, config, legacyDecision, caslDecision);
+    this.assertLegacyAllowed(legacyDecision, resourceId, config);
 
-    if (legacyDecision.allowed !== caslDecision.allowed) {
-      this.caslShadowMetric.recordDisagreement({
-        role: user.role,
-        action: ResourceOwnershipGuard.DEFAULT_ACTION,
-        subject: config.resourceType,
-        decision_legacy: legacyDecision.allowed ? 'allow' : 'deny',
-        decision_casl: caslDecision.allowed ? 'allow' : 'deny',
-      });
+    return true;
+  }
 
-      this.logger.warn({
-        message: 'CASL authorization shadow disagreement',
-        role: user.role,
-        subject: config.resourceType,
-        resourceId,
-        decision_legacy: legacyDecision.allowed ? 'allow' : 'deny',
-        decision_casl: caslDecision.allowed ? 'allow' : 'deny',
-      });
+  private recordShadowDisagreement(
+    user: User & { clientId?: string },
+    resourceId: string | undefined,
+    config: ResourceOwnershipConfig,
+    legacyDecision: OwnershipEvaluation,
+    caslDecision: OwnershipEvaluation,
+  ): void {
+    if (legacyDecision.allowed === caslDecision.allowed) {
+      return;
     }
 
+    this.caslShadowMetric.recordDisagreement({
+      role: user.role,
+      action: ResourceOwnershipGuard.DEFAULT_ACTION,
+      subject: config.resourceType,
+      decision_legacy: legacyDecision.allowed ? 'allow' : 'deny',
+      decision_casl: caslDecision.allowed ? 'allow' : 'deny',
+    });
+
+    this.logger.warn({
+      message: 'CASL authorization shadow disagreement',
+      role: user.role,
+      subject: config.resourceType,
+      resourceId,
+      decision_legacy: legacyDecision.allowed ? 'allow' : 'deny',
+      decision_casl: caslDecision.allowed ? 'allow' : 'deny',
+    });
+  }
+
+  private assertLegacyAllowed(
+    legacyDecision: OwnershipEvaluation,
+    resourceId: string | undefined,
+    config: ResourceOwnershipConfig,
+  ): void {
     if ('notFound' in legacyDecision && legacyDecision.notFound) {
       throw new NotFoundException({
         code: 'resource.not_found_typed',
@@ -101,14 +121,14 @@ export class ResourceOwnershipGuard implements CanActivate {
       });
     }
 
-    if (!legacyDecision.allowed) {
-      if (!resourceId) {
-        throw new ForbiddenException('common.invalid_resource_id');
-      }
-      throw new ForbiddenException(config.errorMessage || 'You do not have permission to access this resource');
+    if (legacyDecision.allowed) {
+      return;
     }
 
-    return true;
+    if (!resourceId) {
+      throw new ForbiddenException('common.invalid_resource_id');
+    }
+    throw new ForbiddenException(config.errorMessage || 'You do not have permission to access this resource');
   }
 
   private async evaluateLegacyDecision(
@@ -186,7 +206,7 @@ export class ResourceOwnershipGuard implements CanActivate {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const userField = config.userField || 'id';
 
-    const safeIdentifier = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+    const safeIdentifier = /^[a-zA-Z_]\w*$/;
     if (!safeIdentifier.test(config.ownerField)) {
       this.logger.error(`ResourceOwnershipGuard: unsafe ownerField rejected: "${config.ownerField}"`);
       return { allowed: false, reason: 'unsafe_field' };

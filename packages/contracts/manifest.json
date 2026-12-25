@@ -1,7 +1,7 @@
 {
   "package": "@softy/contracts",
-  "backendSha": "04d8ff74bc5f849fa68d1ae63990c4b29b341383",
+  "backendSha": "20623650d12717795fbdd30c133f091e18e29e30",
   "schemaVersion": "1.0+openapi-export",
-  "openapiChecksum": "56fb4086f92bd251bfa050bbf011351b2acc1bd39f502435a8f373afd5239e50",
-  "generatedAt": "2026-07-09T23:05:48.151Z"
+  "openapiChecksum": "3bc01f5feb8c7fff8f348ba4aa116a13a17a28a67ef1fccf1fbfd3136bd8d9d0",
+  "generatedAt": "2026-12-25T08:25:50.520Z"
 }

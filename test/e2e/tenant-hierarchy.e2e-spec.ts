@@ -1,16 +1,12 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../../src/app.module';
-import { TransformInterceptor } from '../../src/common/interceptors';
 import { PasswordHashService } from '../../src/common/services/password-hash.service';
-import { MailService } from '../../src/modules/mail/application/mail.service';
-import { Tenant } from '../../src/modules/tenants/entities/tenant.entity';
+import { Tenant } from '../../src/modules/tenants/domain/entities/tenant.entity';
 import { Role } from '../../src/modules/users/domain/enums/role.enum';
+import { createE2eApp } from '../utils/create-e2e-app';
 import { seedTestDatabase } from '../utils/seed-data';
+import { TEST_SECRETS } from '../secrets';
 
 // ... existing imports ...
 
@@ -25,35 +21,7 @@ describe('Tenant Hierarchy & Quotas (e2e)', () => {
   let tenantHost: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
     dataSource = app.get(DataSource);
   });
 
@@ -79,7 +47,7 @@ describe('Tenant Hierarchy & Quotas (e2e)', () => {
     // Create an admin user for child tenant
     const UserRepository = dataSource.getRepository('User');
     const passwordHashService = new PasswordHashService();
-    const password = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const password = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     const passwordHash = await passwordHashService.hash(password);
 
     const childAdmin = await UserRepository.save({
@@ -111,22 +79,20 @@ describe('Tenant Hierarchy & Quotas (e2e)', () => {
     // Quota is 1.
     // Creating another user should fail.
 
-    await request(app.getHttpServer())
+    const refused = await request(app.getHttpServer())
       .post('/api/v1/users')
       .set('Host', tenantHost)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
-        firstName: 'New',
-        lastName: 'User',
         email: 'new@child.com',
-        password: 'Password123!',
+        password: TEST_SECRETS.PASSWORD,
         role: Role.FIELD_STAFF,
       })
       .expect(403);
+    expect(refused.body.code).toBe('tenants.quota_exceeded');
   });
 
-  it.skip('should allow user creation if quota is increased', async () => {
-    // Increase quota directly in DB
+  it('should allow user creation if quota is increased', async () => {
     childTenant.quotas = { max_users: 5 };
     await dataSource.getRepository(Tenant).save(childTenant);
 
@@ -135,10 +101,8 @@ describe('Tenant Hierarchy & Quotas (e2e)', () => {
       .set('Host', tenantHost)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
-        firstName: 'New',
-        lastName: 'User 2',
         email: `new2-${Date.now()}@child.com`,
-        password: 'Password123!',
+        password: TEST_SECRETS.PASSWORD,
         role: Role.FIELD_STAFF,
       })
       .expect(201);

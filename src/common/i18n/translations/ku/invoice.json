@@ -1,3 +1,4 @@
 {
-  "booking_not_found": "نۆرە بە ناسنامەی {bookingId} نەدۆزرایەوە"
+  "booking_not_found": "نۆرە بە ناسنامەی {bookingId} نەدۆزرایەوە",
+  "booking_not_confirmed": "پسوولە تەنها بۆ نۆرەیەکی پشتڕاستکراوە یان تەواوبوو دروست دەکرێت"
 }

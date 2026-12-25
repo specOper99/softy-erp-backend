@@ -7,7 +7,7 @@ import { createMockRepository, createMockTask, createMockUser } from '../../../.
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { AuditService } from '../../audit/application/audit.service';
-import { WalletService } from '../../finance/application/wallet.service';
+import { WALLET_PORT } from '../../finance/application/ports/wallet.port';
 import type { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import type { TaskAssignee } from '../domain/entities/task-assignee.entity';
@@ -94,7 +94,19 @@ describe('TasksService - Comprehensive Tests', () => {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn(),
+      query: jest.fn(),
     },
+  };
+
+  /** Pending balances and what each user's other open tasks account for; everyone else is fully credited. */
+  const mockPending = (pending: Record<string, number> = {}, heldElsewhere: Record<string, number> = {}): void => {
+    mockQueryRunner.manager.query.mockImplementation((sql: string, [, userIds]: [string, string[]]) =>
+      Promise.resolve(
+        sql.includes('employee_wallets')
+          ? userIds.map((userId) => ({ userId, pending: String(pending[userId] ?? 1_000_000) }))
+          : userIds.map((userId) => ({ userId, amount: String(heldElsewhere[userId] ?? 0) })),
+      ),
+    );
   };
 
   const mockAssigneeQueryBuilder = {
@@ -122,7 +134,7 @@ describe('TasksService - Comprehensive Tests', () => {
       providers: [
         TasksService,
         { provide: TaskRepository, useValue: mockTaskRepository },
-        { provide: WalletService, useValue: mockWalletService },
+        { provide: WALLET_PORT, useValue: mockWalletService },
         { provide: EventBus, useValue: mockEventBus },
         { provide: AuditService, useValue: mockAuditService },
         { provide: DataSource, useValue: mockDataSource },
@@ -174,6 +186,7 @@ describe('TasksService - Comprehensive Tests', () => {
       return Promise.resolve(null);
     });
     mockQueryRunner.manager.find.mockResolvedValue([]);
+    mockPending();
 
     jest.spyOn(TenantContextService, 'getTenantIdOrThrow').mockReturnValue('tenant-123');
   });
@@ -365,18 +378,21 @@ describe('TasksService - Comprehensive Tests', () => {
 
   // ============ UPDATE TASK TESTS ============
   describe('update', () => {
-    it('should update task notes', async () => {
-      await service.update('task-uuid-123', {
-        notes: 'Updated notes',
-      });
-      expect(mockTaskRepository.save).toHaveBeenCalled();
+    it('writes only the changed columns, so a status changed meanwhile survives', async () => {
+      await service.update('task-uuid-123', { notes: 'Updated notes' });
+      expect(mockTaskRepository.update).toHaveBeenCalledWith({ id: 'task-uuid-123' }, { notes: 'Updated notes' });
+      expect(mockTaskRepository.save).not.toHaveBeenCalled();
     });
 
-    it('should update task due date', async () => {
-      await service.update('task-uuid-123', {
-        dueDate: '2025-01-15T10:00:00Z',
-      });
-      expect(mockTaskRepository.save).toHaveBeenCalled();
+    it('should update and clear the due date', async () => {
+      await service.update('task-uuid-123', { dueDate: '2025-01-15T10:00:00Z' });
+      expect(mockTaskRepository.update).toHaveBeenLastCalledWith(
+        { id: 'task-uuid-123' },
+        { dueDate: new Date('2025-01-15T10:00:00Z') },
+      );
+
+      await service.update('task-uuid-123', { dueDate: null } as never);
+      expect(mockTaskRepository.update).toHaveBeenLastCalledWith({ id: 'task-uuid-123' }, { dueDate: null });
     });
 
     it('should reject reassignment via update', async () => {
@@ -405,15 +421,15 @@ describe('TasksService - Comprehensive Tests', () => {
     });
 
     it('should reject starting in-progress task', async () => {
-      mockTaskRepository.findOne.mockResolvedValueOnce({
+      mockQueryRunner.manager.findOne.mockResolvedValue({
         ...mockTask,
         status: TaskStatus.IN_PROGRESS,
       });
       await expect(service.startTask('task-uuid-123', adminUser)).rejects.toThrow(BadRequestException);
     });
 
-    it('should reject starting completed task', async () => {
-      mockTaskRepository.findOne.mockResolvedValueOnce({
+    it('should reject starting a task that was completed after it was read', async () => {
+      mockQueryRunner.manager.findOne.mockResolvedValue({
         ...mockTask,
         status: TaskStatus.COMPLETED,
       });
@@ -506,6 +522,7 @@ describe('TasksService - Comprehensive Tests', () => {
         assignedUserId: 'legacy-user',
         commissionSnapshot: 500,
       });
+      mockPending({ 'legacy-user': 0 });
       mockQueryRunner.manager.find.mockResolvedValueOnce([
         {
           id: 'assignee-1',
@@ -544,6 +561,7 @@ describe('TasksService - Comprehensive Tests', () => {
         ...mockTask,
         tenantId: 'tenant-123',
         status: TaskStatus.IN_PROGRESS,
+        assignedUserId: 'staff-1',
       });
       mockQueryRunner.manager.find.mockResolvedValueOnce([
         {
@@ -597,29 +615,39 @@ describe('TasksService - Comprehensive Tests', () => {
       await expect(service.completeTask('task-uuid-123', staffUser)).rejects.toThrow(ForbiddenException);
     });
 
-    it('should fallback to legacy single-assignee commission accrual when no task assignees exist', async () => {
-      mockQueryRunner.manager.findOne.mockResolvedValueOnce({
-        ...mockTask,
-        tenantId: 'tenant-123',
-        status: TaskStatus.IN_PROGRESS,
-        assignedUserId: 'legacy-user',
-        commissionSnapshot: 120,
+    describe('single assignee without task_assignees rows', () => {
+      beforeEach(() => {
+        const task = {
+          ...mockTask,
+          tenantId: 'tenant-123',
+          status: TaskStatus.IN_PROGRESS,
+          assignedUserId: 'legacy-user',
+          commissionSnapshot: 120,
+        };
+        mockQueryRunner.manager.findOne.mockResolvedValueOnce(task).mockResolvedValueOnce(task);
       });
-      mockQueryRunner.manager.findOne.mockResolvedValueOnce({
-        ...mockTask,
-        tenantId: 'tenant-123',
-        status: TaskStatus.IN_PROGRESS,
-        assignedUserId: 'legacy-user',
-        commissionSnapshot: 120,
+
+      it('moves commission that was credited as pending instead of adding it a second time', async () => {
+        mockPending({ 'legacy-user': 120 });
+
+        const result = await service.completeTask('task-uuid-123', adminUser);
+
+        expect(mockWalletService.moveToPayable).toHaveBeenCalledTimes(1);
+        expect(mockWalletService.moveToPayable).toHaveBeenCalledWith(mockQueryRunner.manager, 'legacy-user', 120);
+        expect(mockWalletService.addToPayableBalance).not.toHaveBeenCalled();
+        expect(result.commissionAccrued).toBe(120);
       });
-      mockQueryRunner.manager.find.mockResolvedValueOnce([]);
 
-      const result = await service.completeTask('task-uuid-123', adminUser);
+      it('adds only the part that was never credited, leaving pending owed for other tasks alone', async () => {
+        mockPending({ 'legacy-user': 100 }, { 'legacy-user': 80 });
 
-      expect(mockWalletService.addToPayableBalance).toHaveBeenCalledTimes(1);
-      expect(mockWalletService.addToPayableBalance).toHaveBeenCalledWith(mockQueryRunner.manager, 'legacy-user', 120);
-      expect(result.commissionAccrued).toBe(120);
-      expect(result.walletUpdated).toBe(true);
+        const result = await service.completeTask('task-uuid-123', adminUser);
+
+        expect(mockWalletService.moveToPayable).toHaveBeenCalledWith(mockQueryRunner.manager, 'legacy-user', 20);
+        expect(mockWalletService.addToPayableBalance).toHaveBeenCalledWith(mockQueryRunner.manager, 'legacy-user', 100);
+        expect(result.commissionAccrued).toBe(120);
+        expect(result.walletUpdated).toBe(true);
+      });
     });
 
     it('should complete in-progress task and accrue commission', async () => {
@@ -777,7 +805,7 @@ describe('TasksService - Comprehensive Tests', () => {
         status: TaskStatus.IN_PROGRESS,
       });
 
-      mockWalletService.addToPayableBalance.mockRejectedValueOnce(new Error('Wallet error'));
+      mockWalletService.moveToPayable.mockRejectedValueOnce(new Error('Wallet error'));
       await expect(service.completeTask('task-uuid-123', adminUser)).rejects.toThrow('Wallet error');
       expect(mockQueryRunner.rollbackTransaction).toHaveBeenCalled();
     });

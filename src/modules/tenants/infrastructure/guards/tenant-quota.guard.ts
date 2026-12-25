@@ -12,9 +12,9 @@ interface AuthenticatedRequest extends Request {
 @Injectable()
 export class TenantQuotaGuard implements CanActivate {
   constructor(
-    private reflector: Reflector,
+    private readonly reflector: Reflector,
     @InjectRepository(Tenant)
-    private tenantRepository: Repository<Tenant>,
+    private readonly tenantRepository: Repository<Tenant>,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {

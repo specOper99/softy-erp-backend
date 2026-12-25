@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
+import { EventBus } from '@nestjs/cqrs';
 import { Cron } from '@nestjs/schedule';
 import { format } from 'date-fns';
 import pLimit from 'p-limit';
-import { DataSource, QueryFailedError } from 'typeorm';
+import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
 import { RuntimeFailure } from '../../../common/errors/runtime-failure';
 import { DistributedLockService } from '../../../common/services/distributed-lock.service';
@@ -14,18 +15,17 @@ import { TenantScopedManager } from '../../../common/utils/tenant-scoped-manager
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import { Payout } from '../../finance/domain/entities/payout.entity';
 import { Transaction } from '../../finance/domain/entities/transaction.entity';
-import { Currency } from '../../finance/domain/enums/currency.enum';
 import { PayoutStatus } from '../../finance/domain/enums/payout-status.enum';
-import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
 import { PayoutRepository } from '../../finance/infrastructure/payout.repository';
-import { FinanceService } from '../../finance/application/finance.service';
-import { WalletService } from '../../finance/application/wallet.service';
+import { PayoutRelayService } from '../../finance/application/payout-relay.service';
+import { WALLET_PORT, type WalletPort } from '../../finance/application/ports/wallet.port';
 import { MailService } from '../../mail/application/mail.service';
 import { TenantsService } from '../../tenants/application/tenants.service';
 import { PayrollRunResponseDto, RunPayrollDto } from '../api/dto';
-import { PayrollRun } from '../domain/entities';
+import { PayrollRun, Profile } from '../domain/entities';
 import { PayrollRunRepository } from '../infrastructure/payroll-run.repository';
 import { ProfileRepository } from '../infrastructure/profile.repository';
+import { resolvePayoutGatewayMode } from './payment-gateway.service';
 
 @Injectable()
 export class PayrollService {
@@ -38,15 +38,16 @@ export class PayrollService {
     private readonly profileRepository: ProfileRepository,
     private readonly payrollRunRepository: PayrollRunRepository,
     private readonly payoutRepository: PayoutRepository,
-    _financeService: FinanceService,
-    private readonly walletService: WalletService,
+    @Inject(WALLET_PORT) private readonly walletService: WalletPort,
     _mailService: MailService,
     private readonly auditService: AuditPublisher,
     dataSource: DataSource,
     private readonly tenantsService: TenantsService,
     private readonly distributedLockService: DistributedLockService,
+    private readonly payoutRelayService: PayoutRelayService,
+    eventBus: EventBus,
   ) {
-    this.tenantTx = new TenantScopedManager(dataSource);
+    this.tenantTx = new TenantScopedManager(dataSource, eventBus);
   }
 
   /**
@@ -55,12 +56,17 @@ export class PayrollService {
    * Transactional steps:
    * 1. Get all employees with Profile and EmployeeWallet
    * 2. Calculate total: base_salary + payable_balance
-   * 3. Create PAYROLL expense transaction for each
+   * 3. Queue a PENDING payout for each (the relay posts the PAYROLL expense when it is paid)
    * 4. Reset payable_balance to 0
    * 5. Rollback all on failure
    */
   @Cron('59 23 28 * *') // Run on 28th of each month at 23:59
   async runScheduledPayroll(): Promise<void> {
+    if (resolvePayoutGatewayMode() === 'disabled') {
+      this.logger.error('Scheduled payroll skipped: PAYOUT_GATEWAY is disabled, so no salary can be paid.');
+      return;
+    }
+
     // Use Redis-based distributed lock instead of unsafe PostgreSQL advisory locks
     const result = await this.distributedLockService.withLock(
       'payroll:scheduled-run',
@@ -68,36 +74,14 @@ export class PayrollService {
         this.logger.log('Starting scheduled payroll run for all tenants...');
 
         // Iterate all tenants since cron jobs don't have HTTP request context
-        const tenants = await this.tenantsService.findAll();
+        const tenants = await this.tenantsService.findAllForJobs();
         const failedTenants: string[] = [];
 
+        // Goes on even if the lock is lost: payouts are unique per employee and period, and the next run is a month away.
         // PERFORMANCE FIX: Use bounded concurrency instead of sequential processing
         const limit = pLimit(5); // Max 5 concurrent tenant payroll runs
 
-        const processPayrollForTenant = async (tenant: { id: string; slug: string }) => {
-          try {
-            // Run payroll within tenant context
-            await new Promise<void>((resolve, reject) => {
-              TenantContextService.run(tenant.id, () => {
-                this.runPayroll()
-                  .then((payrollResult) => {
-                    this.logger.log(
-                      `Payroll completed for tenant ${tenant.slug}: ${payrollResult.totalEmployees} employees, $${payrollResult.totalPayout} total`,
-                    );
-                    resolve();
-                  })
-                  .catch((error: unknown) => {
-                    reject(error instanceof Error ? error : new Error(String(error)));
-                  });
-              });
-            });
-          } catch (error) {
-            this.logger.error(`Payroll run failed for tenant ${tenant.slug}`, error);
-            failedTenants.push(tenant.slug);
-          }
-        };
-
-        await Promise.all(tenants.map((tenant) => limit(() => processPayrollForTenant(tenant))));
+        await Promise.all(tenants.map((tenant) => limit(() => this.processPayrollForTenant(tenant, failedTenants))));
 
         if (failedTenants.length > 0) {
           throw new RuntimeFailure(`Scheduled payroll failed for tenant(s): ${failedTenants.join(', ')}`);
@@ -116,6 +100,11 @@ export class PayrollService {
 
   async runPayroll(dto: RunPayrollDto = new RunPayrollDto()): Promise<PayrollRunResponseDto> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
+
+    // Refuse up front: queued payouts could never be paid, and the user would not find out why.
+    if (resolvePayoutGatewayMode() === 'disabled') {
+      throw new ConflictException('hr.payout_gateway_disabled');
+    }
 
     // Resolve target period from DTO or default to current month/year
     const now = new Date();
@@ -233,15 +222,29 @@ export class PayrollService {
     };
   }
 
-  async getPayrollHistory(
-    query: { getSkip(): number; getTake(): number } = { getSkip: () => 0, getTake: () => 20 },
-  ): Promise<PayrollRun[]> {
+  async getPayrollHistory(query?: { getSkip(): number; getTake(): number }): Promise<PayrollRun[]> {
+    const resolved = query ?? { getSkip: () => 0, getTake: () => 20 };
     return this.payrollRunRepository.find({
       where: {},
       order: { processedAt: 'DESC' },
-      skip: query.getSkip(),
-      take: query.getTake(),
+      skip: resolved.getSkip(),
+      take: resolved.getTake(),
     });
+  }
+
+  /** Run payroll inside a tenant CLS context; collect failures without aborting siblings. */
+  private async processPayrollForTenant(tenant: { id: string; slug: string }, failedTenants: string[]): Promise<void> {
+    try {
+      await TenantContextService.run(tenant.id, async () => {
+        const payrollResult = await this.runPayroll();
+        this.logger.log(
+          `Payroll completed for tenant ${tenant.slug}: ${payrollResult.totalEmployees} employees, $${payrollResult.totalPayout} total`,
+        );
+      });
+    } catch (error) {
+      this.logger.error(`Payroll run failed for tenant ${tenant.slug}`, error);
+      failedTenants.push(tenant.slug);
+    }
   }
 
   async getPayrollHistoryCursor(
@@ -262,9 +265,9 @@ export class PayrollService {
 
   /**
    * Process a single batch of payroll.
-   * Uses two-phase approach:
-   * Phase 1: Calculate payouts and prepare data (no transaction)
-   * Phase 2: For each employee - call gateway, then create transaction (separate transaction per employee)
+   * One transaction per employee queues a PENDING payout, or puts that month's FAILED payout
+   * back in the queue. Nothing is posted to the ledger here, so `transactionIds` stays empty:
+   * the payout relay posts the PAYROLL expense once, when the payout is paid.
    */
   async processPayrollBatch(
     tenantId: string,
@@ -276,7 +279,7 @@ export class PayrollService {
     totalPayout: number;
     employeesProcessed: number;
   }> {
-    // Phase 1: Fetch profiles and calculate payouts (outside transaction)
+    const { baseCurrency } = await this.tenantsService.findOne(tenantId);
     const profiles = await this.profileRepository.find({
       where: { tenantId },
       order: { id: 'ASC' },
@@ -284,7 +287,6 @@ export class PayrollService {
       take,
     });
 
-    const transactionIds: string[] = [];
     let totalPayout = 0;
     let employeesProcessed = 0;
 
@@ -309,65 +311,17 @@ export class PayrollService {
             const existingPayout = await TenantContextService.run(tenantId, () =>
               this.payoutRepository.findOne({ where: { idempotencyKey } }),
             );
-            if (existingPayout) {
+            if (existingPayout && existingPayout.status !== PayoutStatus.FAILED) {
               this.logger.log(`Skipping already existing payout for ${idempotencyKey}`);
               return null;
             }
 
-            const result = await this.tenantTx.run(async (manager) => {
-              const wallet = await this.walletService.getOrCreateWalletWithManager(manager, profile.userId);
-
-              const commissionPayable = wallet ? Number(wallet.payableBalance) || 0 : 0;
-              const totalAmount = MathUtils.add(baseSalary, commissionPayable);
-
-              if (totalAmount <= 0) {
-                return null; // Skip this employee
-              }
-
-              const payout = manager.create(Payout, {
-                tenantId,
-                idempotencyKey,
-                amount: totalAmount,
-                commissionAmount: commissionPayable,
-                payoutDate: new Date(),
-                status: PayoutStatus.PENDING,
-                notes: `Pending payroll for ${referenceId}`,
-                currency: Currency.USD,
-                metadata: {
-                  userId: profile.userId,
-                  employeeName: `${profile.firstName || ''} ${profile.lastName || ''}`,
-                  bankAccount: profile.bankAccount || 'NO_BANK_ACCOUNT',
-                  referenceId,
-                },
-              });
-
-              await manager.save(payout);
-
-              // Create corresponding transaction record for the payout
-              const transaction = manager.create(Transaction, {
-                tenantId,
-                type: TransactionType.PAYROLL,
-                currency: Currency.USD,
-                exchangeRate: 1.0,
-                amount: totalAmount,
-                category: 'Payroll',
-                department: profile.department || 'Operations',
-                payoutId: payout.id,
-                description: `Payroll payout for ${profile.firstName || ''} ${profile.lastName || ''}`,
-                transactionDate: new Date(),
-              });
-
-              await manager.save(transaction);
-
-              if (wallet && commissionPayable > 0) {
-                await this.walletService.resetPayableBalance(manager, profile.userId);
-              }
-
-              return { transaction, totalAmount };
-            });
+            const result = await this.tenantTx.run((manager) =>
+              this.queuePayout(manager, { tenantId, profile, baseSalary, baseCurrency, idempotencyKey, referenceId }),
+            );
 
             if (result) {
-              transactionIds.push(result.transaction.id);
+              await this.payoutRelayService.notifyLedgerRows(result.reversals);
               totalPayout = MathUtils.add(totalPayout, result.totalAmount);
               employeesProcessed++;
             }
@@ -397,6 +351,79 @@ export class PayrollService {
       throw new RuntimeFailure(`Payroll batch failed for ${rejected.length} employee(s): ${allReasons}`);
     }
 
-    return { transactionIds, totalPayout, employeesProcessed };
+    return { transactionIds: [], totalPayout, employeesProcessed };
+  }
+
+  /**
+   * Create this month's payout, or re-queue the FAILED one with today's amounts.
+   * Returns null when there is nothing to pay or another run already queued it.
+   */
+  private async queuePayout(
+    manager: EntityManager,
+    input: {
+      tenantId: string;
+      profile: Profile;
+      baseSalary: number;
+      baseCurrency: Payout['currency'];
+      idempotencyKey: string;
+      referenceId: string;
+    },
+  ): Promise<{ totalAmount: number; reversals: Transaction[] } | null> {
+    const { tenantId, profile, baseSalary, baseCurrency, idempotencyKey, referenceId } = input;
+
+    const previous = await manager.findOne(Payout, {
+      where: { tenantId, idempotencyKey },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (previous && previous.status !== PayoutStatus.FAILED) {
+      return null;
+    }
+
+    // A failed payout already returned its commission to the wallet, so this picks it up again.
+    const wallet = await this.walletService.getOrCreateWalletWithManager(manager, profile.userId);
+    const commissionPayable = wallet ? Number(wallet.payableBalance) || 0 : 0;
+    const totalAmount = MathUtils.add(baseSalary, commissionPayable);
+
+    if (totalAmount <= 0) {
+      return null; // Skip this employee
+    }
+
+    const payout = previous ?? manager.create(Payout, { tenantId, idempotencyKey });
+    const reversals = previous ? await this.payoutRelayService.reverseUnpaidPostings(manager, previous) : [];
+
+    Object.assign(payout, {
+      amount: totalAmount,
+      commissionAmount: commissionPayable,
+      payoutDate: new Date(),
+      status: PayoutStatus.PENDING,
+      notes: previous
+        ? `${previous.notes || ''} | Retried payroll for ${referenceId}`
+        : `Pending payroll for ${referenceId}`,
+      currency: baseCurrency,
+      metadata: {
+        userId: profile.userId,
+        employeeName: `${profile.firstName || ''} ${profile.lastName || ''}`,
+        bankAccount: profile.bankAccount || 'NO_BANK_ACCOUNT',
+        department: profile.department || 'Operations',
+        referenceId,
+      },
+    });
+    await manager.save(payout);
+
+    if (wallet && commissionPayable > 0) {
+      await this.walletService.resetPayableBalance(manager, profile.userId);
+    }
+
+    return { totalAmount, reversals };
+  }
+
+  /** List payouts waiting for ops to confirm a manual bank transfer. */
+  async listAwaitingTransferPayouts(limit = 100): Promise<Payout[]> {
+    return this.payoutRepository.findAwaitingTransfer(limit);
+  }
+
+  /** Confirm manual bank transfer for a payout in AWAITING_TRANSFER. */
+  async confirmManualBankTransfer(payoutId: string, bankReference: string): Promise<Payout> {
+    return this.payoutRelayService.confirmManualBankTransfer(payoutId, bankReference);
   }
 }

@@ -3,20 +3,15 @@ import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import { createHash } from 'node:crypto';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
-import { redactEmail } from '../../../common/utils/error.util';
 import {
-  BookingCancellationJobData,
   BookingConfirmationJobData,
   BookingEmailData,
-  CancellationEmailData,
   EMAIL_QUEUE,
   EmailJobData,
   EmailVerificationEmailData,
   NewDeviceLoginEmailData,
   NewDeviceLoginJobData,
   PasswordResetEmailData,
-  PaymentReceiptEmailData,
-  PaymentReceiptJobData,
   PayrollEmailData,
   PayrollJobData,
   SuspiciousActivityEmailData,
@@ -41,6 +36,9 @@ export class MailQueueService {
   private readonly defaultJobOptions = {
     attempts: 3,
     backoff: { type: 'exponential' as const, delay: 2000 },
+    // Payloads hold reset / verification tokens: do not leave them in Redis.
+    removeOnComplete: true,
+    removeOnFail: { age: 24 * 60 * 60, count: 100 },
   };
 
   async queueBookingConfirmation(data: BookingEmailData): Promise<void> {
@@ -211,59 +209,6 @@ export class MailQueueService {
       this.defaultJobOptions,
     );
     this.logger.log(`Queued suspicious activity alert [user:${this.hashId(data.email)}]`);
-  }
-
-  async queueCancellationEmail(data: CancellationEmailData): Promise<void> {
-    const tenantId = TenantContextService.getTenantIdOrThrow();
-    const jobData: BookingCancellationJobData = {
-      tenantId,
-      clientName: data.clientName,
-      to: data.to,
-      bookingId: data.bookingId,
-      eventDate: data.eventDate.toISOString(),
-      cancelledAt: data.cancelledAt.toISOString(),
-      daysBeforeEvent: data.daysBeforeEvent,
-      cancellationReason: data.cancellationReason,
-      amountPaid: data.amountPaid,
-      refundAmount: data.refundAmount,
-      refundPercentage: data.refundPercentage,
-    };
-
-    if (!this.emailQueue) {
-      this.logger.warn(`Email queue not available. Skipping cancellation email to ${redactEmail(data.to)}`);
-      return;
-    }
-
-    await this.emailQueue.add(
-      'booking-cancellation',
-      { type: 'booking-cancellation', data: jobData },
-      this.defaultJobOptions,
-    );
-    this.logger.log(`Queued cancellation email for ${data.bookingId}`);
-  }
-
-  async queuePaymentReceipt(data: PaymentReceiptEmailData): Promise<void> {
-    const tenantId = TenantContextService.getTenantIdOrThrow();
-    const jobData: PaymentReceiptJobData = {
-      tenantId,
-      clientName: data.clientName,
-      to: data.to,
-      bookingId: data.bookingId,
-      eventDate: data.eventDate.toISOString(),
-      amount: data.amount,
-      paymentMethod: data.paymentMethod,
-      reference: data.reference,
-      totalPrice: data.totalPrice,
-      amountPaid: data.amountPaid,
-    };
-
-    if (!this.emailQueue) {
-      this.logger.warn(`Email queue not available. Skipping payment receipt email to ${redactEmail(data.to)}`);
-      return;
-    }
-
-    await this.emailQueue.add('payment-receipt', { type: 'payment-receipt', data: jobData }, this.defaultJobOptions);
-    this.logger.log(`Queued payment receipt email for ${data.reference}`);
   }
 
   /** Produce a short stable pseudonymous identifier — never log raw PII. */

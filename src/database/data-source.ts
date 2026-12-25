@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { join } from 'path';
+import { join } from 'node:path';
 import type { DataSourceOptions } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { getDatabaseConnectionConfig } from './db-config';
@@ -50,6 +50,12 @@ import { PlatformAuditLog } from '../modules/platform/domain/entities/platform-a
 import { PlatformUser } from '../modules/platform/domain/entities/platform-user.entity';
 import { PlatformRefreshToken } from '../modules/platform/domain/entities/platform-refresh-token.entity';
 import { PrivacyRequest } from '../modules/privacy/domain/entities/privacy-request.entity';
+import { IncentiveLedgerEntry } from '../modules/incentives/infrastructure/persistence/incentive-ledger-entry.entity';
+import { Incentive } from '../modules/incentives/infrastructure/persistence/incentive.entity';
+import { Review } from '../modules/reviews/domain/entities/review.entity';
+import { StaffAvailabilitySlot } from '../modules/hr/domain/entities/staff-availability-slot.entity';
+import { WebhookDelivery } from '../modules/webhooks/domain/entities/webhook-delivery.entity';
+import { Webhook } from '../modules/webhooks/domain/entities/webhook.entity';
 
 patchTypeOrmMigrationOrdering();
 
@@ -96,6 +102,12 @@ export const ALL_ENTITIES = [
   PlatformUser,
   PlatformRefreshToken,
   PrivacyRequest,
+  Review,
+  Incentive,
+  IncentiveLedgerEntry,
+  StaffAvailabilitySlot,
+  Webhook,
+  WebhookDelivery,
 ];
 
 export const dataSourceOptions: DataSourceOptions = {

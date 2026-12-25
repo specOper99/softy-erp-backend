@@ -9,7 +9,7 @@ on:
 jobs:
   migration-check:
     name: Validate Migrations
-    runs-on: [self-hosted, linux, x64, docker]
+    runs-on: ubuntu-latest
 
     # PostgreSQL service for real migration testing
     services:

@@ -1,14 +1,15 @@
 import { sanitizeFormat, sanitizeObject } from './log-sanitizer';
+import { TEST_SECRETS } from '../../../test/secrets';
 
 describe('LogSanitizer', () => {
   it('should redact sensitive keys case-insensitively', () => {
     const input = {
       user: 'testuser',
-      password: 'mypassword',
-      PASSWORD: 'UPPERPASSWORD',
-      secret_key: 'topsecret',
+      password: TEST_SECRETS.SANITIZER_SAMPLE,
+      PASSWORD: TEST_SECRETS.SANITIZER_SAMPLE.toUpperCase(),
+      secret_key: TEST_SECRETS.SANITIZER_SAMPLE,
       nested: {
-        token: 'sensitive-token',
+        token: TEST_SECRETS.SANITIZER_SAMPLE,
       },
     };
 
@@ -31,12 +32,12 @@ describe('LogSanitizer', () => {
   it('should return non-object/non-array as is', () => {
     expect(sanitizeObject('string')).toBe('string');
     expect(sanitizeObject(123)).toBe(123);
-    expect(sanitizeObject(null)).toBe(null);
+    expect(sanitizeObject(null)).toBeNull();
   });
 
   it('should provide a winston format that sanitizes', () => {
     const format = sanitizeFormat();
-    const info = { level: 'info', message: 'test', password: 'secret' };
+    const info = { level: 'info', message: 'test', password: TEST_SECRETS.SANITIZER_SAMPLE };
     const result = format.transform(info, {});
     expect((result as Record<string, unknown>).password).toBe('[REDACTED]');
   });

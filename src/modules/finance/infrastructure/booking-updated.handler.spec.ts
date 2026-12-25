@@ -1,5 +1,9 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
+import { EVENTS_HANDLER_METADATA } from '@nestjs/cqrs/dist/decorators/constants';
+import { BookingCancelledEvent } from '../../bookings/domain/events/booking-cancelled.event';
+import { BookingCompletedEvent } from '../../bookings/domain/events/booking-completed.event';
+import { BookingConfirmedEvent } from '../../bookings/domain/events/booking-confirmed.event';
 import { BookingUpdatedEvent } from '../../bookings/domain/events/booking-updated.event';
 import { FinancialReportService } from '../application/financial-report.service';
 import { BookingUpdatedHandler } from './booking-updated.handler';
@@ -31,6 +35,12 @@ describe('BookingUpdatedHandler', () => {
     await handler.handle(event);
 
     expect(financialReportService.invalidateReportCaches).toHaveBeenCalledWith('tenant-456');
+  });
+
+  it('also listens to the events that change which bookings a report counts', () => {
+    expect(Reflect.getMetadata(EVENTS_HANDLER_METADATA, BookingUpdatedHandler)).toEqual(
+      expect.arrayContaining([BookingConfirmedEvent, BookingCompletedEvent, BookingCancelledEvent]),
+    );
   });
 
   it('should log error if invalidation fails', async () => {

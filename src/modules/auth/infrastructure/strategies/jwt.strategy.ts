@@ -6,9 +6,10 @@ import { getAllowedJwtAlgorithm } from '../../../../common/utils/jwt-algorithm.u
 import { AuthService } from '../../application/auth.service';
 import { TokenPayload } from '../../application/token.service';
 
-import type { Request } from 'express';
+import type { RequestWithTokenClaims } from '../../../../common/types/token-claims';
 import { TokenBlacklistService } from '../../application/token-blacklist.service';
 import { RuntimeFailure } from '../../../../common/errors/runtime-failure';
+import { getRequestContext } from '../../../../common/logger/request-context';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -44,7 +45,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(req: Request, payload: TokenPayload) {
+  async validate(req: RequestWithTokenClaims, payload: TokenPayload) {
     const token = ExtractJwt.fromAuthHeaderAsBearerToken()(req);
     if (token) {
       const isBlacklisted = await this.tokenBlacklistService.isBlacklisted(token);
@@ -52,6 +53,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         return null; // Reject request
       }
     }
-    return this.authService.validateUser(payload);
+    const user = await this.authService.validateUser(payload);
+    const context = getRequestContext();
+    if (context) context.impersonationSessionId = payload.impersonationSessionId;
+    req.tokenClaims = { sessionId: payload.sid, impersonationSessionId: payload.impersonationSessionId };
+    return user;
   }
 }

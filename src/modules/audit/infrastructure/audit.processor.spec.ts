@@ -72,7 +72,8 @@ describe('AuditProcessor', () => {
 
     it('should ignore other jobs', async () => {
       const job = { name: 'unknown', data: {} } as Job;
-      await processor.process(job);
+      await expect(processor.process(job)).resolves.toBeUndefined();
+      expect(mockDataSource.transaction).not.toHaveBeenCalled();
     });
 
     it('should discard and fail when tenantId is missing', async () => {

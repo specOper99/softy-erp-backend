@@ -22,11 +22,16 @@ function timesOverlap(startA: string, endA: string, startB: string, endB: string
   return toMinutes(startA) < toMinutes(endB) && toMinutes(startB) < toMinutes(endA);
 }
 
+/** `date` columns are typed Date but load as 'YYYY-MM-DD' strings; new values are Dates. Compare both as text. */
+function toDay(value: Date | string): string {
+  return typeof value === 'string' ? value.slice(0, 10) : value.toISOString().slice(0, 10);
+}
+
 /** True if two date ranges [fromA, toA] and [fromB, toB] overlap (toX=null means open-ended) */
 function dateRangesOverlap(fromA: Date, toA: Date | null, fromB: Date, toB: Date | null): boolean {
-  const aEnd = toA ?? new Date('9999-12-31');
-  const bEnd = toB ?? new Date('9999-12-31');
-  return fromA <= bEnd && fromB <= aEnd;
+  const aEnd = toA ? toDay(toA) : '9999-12-31';
+  const bEnd = toB ? toDay(toB) : '9999-12-31';
+  return toDay(fromA) <= bEnd && toDay(fromB) <= aEnd;
 }
 
 @Injectable()
@@ -43,7 +48,7 @@ export class StaffAvailabilitySlotService {
     const effectiveFrom = new Date(dto.effectiveFrom);
     const effectiveTo = dto.effectiveTo ? new Date(dto.effectiveTo) : null;
 
-    if (effectiveTo && effectiveTo < effectiveFrom) {
+    if (effectiveTo && toDay(effectiveTo) < toDay(effectiveFrom)) {
       throw new BadRequestException('hr.availability_slot_effective_to_before_from');
     }
 
@@ -96,7 +101,7 @@ export class StaffAvailabilitySlotService {
 
     const effectiveFrom = slot.effectiveFrom;
     const effectiveTo = slot.effectiveTo;
-    if (effectiveTo && effectiveTo < effectiveFrom) {
+    if (effectiveTo && toDay(effectiveTo) < toDay(effectiveFrom)) {
       throw new BadRequestException('hr.availability_slot_effective_to_before_from');
     }
 

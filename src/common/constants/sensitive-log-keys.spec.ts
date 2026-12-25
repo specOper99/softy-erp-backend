@@ -12,10 +12,26 @@ describe('sensitive-log-keys', () => {
 
   it('includes core auth and financial identifiers', () => {
     expect(SENSITIVE_KEYS).toEqual(
-      expect.arrayContaining(['password', 'accessToken', 'refresh_token', 'creditCard', 'ssn', 'ipAddress']),
+      expect.arrayContaining([
+        'password',
+        'accessToken',
+        'refresh_token',
+        'creditCard',
+        'ssn',
+        'bankAccount',
+        'ipAddress',
+      ]),
     );
     expect(PII_FIELD_PATTERNS).toEqual(
-      expect.arrayContaining(['password', 'accesstoken', 'refreshtoken', 'creditcard', 'ssn', 'ipaddress']),
+      expect.arrayContaining([
+        'password',
+        'accesstoken',
+        'refreshtoken',
+        'creditcard',
+        'ssn',
+        'bankaccount',
+        'ipaddress',
+      ]),
     );
   });
 });

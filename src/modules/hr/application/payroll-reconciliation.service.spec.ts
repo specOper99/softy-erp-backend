@@ -37,7 +37,7 @@ describe('PayrollReconciliationService', () => {
   };
 
   const mockTenantsService = {
-    findAll: jest.fn(),
+    findAllForJobs: jest.fn(),
   };
 
   const mockDistributedLockService = {
@@ -167,7 +167,7 @@ describe('PayrollReconciliationService', () => {
       await service.runNightlyReconciliation();
 
       expect(distributedLockService.withLock).toHaveBeenCalled();
-      expect(tenantsService.findAll).not.toHaveBeenCalled();
+      expect(tenantsService.findAllForJobs).not.toHaveBeenCalled();
     });
 
     it('should process all tenants when lock is acquired', async () => {
@@ -176,7 +176,7 @@ describe('PayrollReconciliationService', () => {
         return fn();
       });
 
-      mockTenantsService.findAll.mockResolvedValue([
+      mockTenantsService.findAllForJobs.mockResolvedValue([
         { id: 'tenant-1', slug: 'tenant-1' },
         { id: 'tenant-2', slug: 'tenant-2' },
       ]);
@@ -186,7 +186,7 @@ describe('PayrollReconciliationService', () => {
 
       await service.runNightlyReconciliation();
 
-      expect(tenantsService.findAll).toHaveBeenCalled();
+      expect(tenantsService.findAllForJobs).toHaveBeenCalled();
     });
 
     it('should create tickets for mismatches', async () => {
@@ -194,7 +194,7 @@ describe('PayrollReconciliationService', () => {
         return fn();
       });
 
-      mockTenantsService.findAll.mockResolvedValue([{ id: 'tenant-1', slug: 'tenant-1' }]);
+      mockTenantsService.findAllForJobs.mockResolvedValue([{ id: 'tenant-1', slug: 'tenant-1' }]);
 
       const stalePayout: Partial<Payout> = {
         id: 'payout-critical',

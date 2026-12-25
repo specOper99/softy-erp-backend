@@ -13,7 +13,7 @@ import {
 } from 'class-validator';
 import { SanitizeHtml } from '../../../../common/decorators/sanitize-html.decorator';
 import { CursorPaginationDto } from '../../../../common/dto/cursor-pagination.dto';
-import { PaginationDto } from '../../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../../common/dto/combined-pagination.dto';
 import { Currency } from '../../domain/enums/currency.enum';
 import { TransactionType } from '../../domain/enums/transaction-type.enum';
 import { allowsNegativeIncomeForRefundOrReversal } from '../../domain/helpers/transaction-rule.util';
@@ -190,12 +190,12 @@ class TransactionQueryFields {
   type?: TransactionType;
 
   @ApiPropertyOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   @IsOptional()
   startDate?: string;
 
   @ApiPropertyOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   @IsOptional()
   endDate?: string;
 
@@ -205,19 +205,19 @@ class TransactionQueryFields {
   bookingId?: string;
 }
 
-export class TransactionFilterDto extends PaginationDto {
+export class TransactionFilterDto extends CombinedPaginationDto {
   @ApiPropertyOptional({ enum: TransactionType })
   @IsEnum(TransactionType)
   @IsOptional()
   type?: TransactionType;
 
   @ApiPropertyOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   @IsOptional()
   startDate?: string;
 
   @ApiPropertyOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   @IsOptional()
   endDate?: string;
 

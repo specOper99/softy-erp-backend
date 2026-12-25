@@ -1,15 +1,19 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Counter } from 'prom-client';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { EntityManager, In, MoreThan, Repository } from 'typeorm';
 import { FlagsService } from '../../../common/flags/flags.service';
 import { MetricsFactory } from '../../../common/services/metrics.factory';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { CreateTenantDto } from '../api/dto/create-tenant.dto';
 import { StudioSettingsResponseDto, UpdateStudioSettingsDto, WorkingHoursDto } from '../api/dto/studio-settings.dto';
-import { UpdateTenantDto } from '../api/dto/update-tenant.dto';
+import { UpdateStudioTenantDto } from '../api/dto/update-tenant.dto';
 import { Tenant } from '../domain/entities/tenant.entity';
 import { TenantStatus } from '../domain/enums/tenant-status.enum';
+
+/** The same tenants that TenantGuard lets work. */
+const OPERATING_STATUSES = [TenantStatus.ACTIVE, TenantStatus.GRACE_PERIOD];
+const JOB_PAGE_SIZE = 500;
 
 @Injectable()
 export class TenantsService {
@@ -39,12 +43,31 @@ export class TenantsService {
   }
 
   // PERFORMANCE: Added pagination to prevent unbounded query memory consumption
-  async findAll(query: PaginationDto = new PaginationDto()): Promise<Tenant[]> {
+  async findAll(query: CombinedPaginationDto = new CombinedPaginationDto()): Promise<Tenant[]> {
     return this.tenantRepository.find({
       skip: query.getSkip(),
       take: query.getTake(),
       order: { createdAt: 'DESC' },
     });
+  }
+
+  /**
+   * Every operating tenant, for background jobs; findAll() returns a single page. Reads in pages
+   * ordered by id, so a tenant created or removed meanwhile cannot make another one be skipped.
+   */
+  async findAllForJobs(): Promise<Tenant[]> {
+    const tenants: Tenant[] = [];
+    let page: Tenant[];
+    do {
+      const last = tenants.at(-1);
+      page = await this.tenantRepository.find({
+        where: { status: In(OPERATING_STATUSES), ...(last ? { id: MoreThan(last.id) } : {}) },
+        order: { id: 'ASC' },
+        take: JOB_PAGE_SIZE,
+      });
+      tenants.push(...page);
+    } while (page.length === JOB_PAGE_SIZE);
+    return tenants;
   }
 
   async findOne(id: string): Promise<Tenant> {
@@ -88,19 +111,9 @@ export class TenantsService {
     }
   }
 
-  async update(id: string, updateTenantDto: UpdateTenantDto): Promise<Tenant> {
+  async update(id: string, dto: UpdateStudioTenantDto): Promise<Tenant> {
     const tenant = await this.findOne(id);
-    const { parentTenantId, ...rest } = updateTenantDto;
-
-    if (rest.name !== undefined) tenant.name = rest.name;
-    if (rest.slug !== undefined) tenant.slug = rest.slug;
-    if (rest.subscriptionPlan !== undefined) tenant.subscriptionPlan = rest.subscriptionPlan;
-
-    if (parentTenantId) {
-      // Efficiently set relation by ID without loading the whole entity
-      tenant.parent = { id: parentTenantId } as Tenant;
-    }
-
+    if (dto.name !== undefined) tenant.name = dto.name;
     return this.tenantRepository.save(tenant);
   }
 

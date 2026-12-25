@@ -1,4 +1,4 @@
-import { HealthCheckError } from '@nestjs/terminus';
+import { HealthIndicatorService } from '@nestjs/terminus';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { DatabaseResilienceService } from '../../../../common/resilience/database-resilience.service';
@@ -18,6 +18,7 @@ describe('CircuitBreakerHealthIndicator', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CircuitBreakerHealthIndicator,
+        HealthIndicatorService,
         {
           provide: DatabaseResilienceService,
           useValue: mockDbResilience,
@@ -60,7 +61,7 @@ describe('CircuitBreakerHealthIndicator', () => {
     });
   });
 
-  it('should report unhealthy (throw error)', () => {
+  it('should report unhealthy (down status)', () => {
     mockDbResilience.isHealthy.mockReturnValue(false);
     mockDbResilience.getState.mockReturnValue('OPEN');
     mockDbResilience.getStats.mockReturnValue({
@@ -70,6 +71,16 @@ describe('CircuitBreakerHealthIndicator', () => {
       fallbacks: 0,
     });
 
-    expect(() => indicator.isHealthy('db_circuit')).toThrow(HealthCheckError);
+    const result = indicator.isHealthy('db_circuit');
+    expect(result).toEqual({
+      db_circuit: {
+        status: 'down',
+        state: 'OPEN',
+        failures: 5,
+        successes: 0,
+        rejects: 5,
+        fallbacks: 0,
+      },
+    });
   });
 });

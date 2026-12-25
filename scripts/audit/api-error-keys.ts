@@ -54,12 +54,19 @@ function walkTsFiles(dir: string, out: string[]): void {
   }
 }
 
+function stripLineComment(line: string): string {
+  const hash = line.indexOf('//');
+  return hash >= 0 ? line.slice(0, hash) : line;
+}
+
 /** Extract first string arg of throw new XException('...') or new XException("...") */
 function extractExceptionStrings(line: string): string[] {
   const out: string[] = [];
-  const re = /(?:throw\s+)?new\s+\w*Exception\s*\(\s*([`'"])([\s\S]*?)\1/g;
+  // Bounded identifier before Exception — avoid `\w*` backtracking (S8786).
+  // `\w+Exception` (not `\w*`) — avoids S8786 empty-quantifier backtracking.
+  const re = /(?:throw\s+)?new\s+\w+Exception\s*\(\s*(['"`])([^'"`]*)\1/g;
   let m: RegExpExecArray | null;
-  const simplified = line.replace(/\/\/.*$/, '');
+  const simplified = stripLineComment(line);
   while ((m = re.exec(simplified)) !== null) {
     const body = m[2];
     if (body && !body.includes('${') && !body.includes('\n')) {
@@ -81,7 +88,7 @@ function main(): void {
     const isSpec = file.endsWith('.spec.ts');
     const lines = fs.readFileSync(file, 'utf-8').split('\n');
     lines.forEach((line, idx) => {
-      if (!/\w*Exception\s*\(/.test(line)) return;
+      if (!/Exception\s*\(/.test(line)) return;
       const strings = extractExceptionStrings(line);
       for (const s of strings) {
         if (!s.includes('.') || !KEY_LIKE.test(s)) {

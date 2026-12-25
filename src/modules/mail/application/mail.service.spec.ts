@@ -1,7 +1,13 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { MailService } from './mail.service';
-import type { BookingEmailData, PayrollEmailData, TaskAssignmentEmailData } from './mail.types';
+import type {
+  BookingEmailData,
+  CancellationEmailData,
+  PaymentReceiptEmailData,
+  PayrollEmailData,
+  TaskAssignmentEmailData,
+} from './mail.types';
 import { MailQueueService } from './mail-queue.service';
 import { MailSenderService } from './mail-sender.service';
 
@@ -22,6 +28,8 @@ describe('MailService', () => {
 
   const mockSenderService = {
     sendBookingConfirmation: jest.fn(),
+    sendCancellationEmail: jest.fn(),
+    sendPaymentReceipt: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -82,5 +90,16 @@ describe('MailService', () => {
       await service.sendBookingConfirmation(data);
       expect(senderService.sendBookingConfirmation).toHaveBeenCalledWith(data, 'en');
     });
+  });
+
+  it('sends cancellations and receipts directly instead of queueing them again', async () => {
+    const cancellation = { to: 'test@example.com' } as unknown as CancellationEmailData;
+    const receipt = { to: 'test@example.com' } as unknown as PaymentReceiptEmailData;
+
+    await service.sendCancellationEmail(cancellation);
+    await service.sendPaymentReceipt(receipt);
+
+    expect(senderService.sendCancellationEmail).toHaveBeenCalledWith(cancellation, 'en');
+    expect(senderService.sendPaymentReceipt).toHaveBeenCalledWith(receipt, 'en');
   });
 });

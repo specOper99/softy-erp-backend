@@ -8,7 +8,9 @@
     "passwordReset": "ڕیسێتکردنی وشەی نهینی",
     "emailVerification": "پشتڕاستکردنەوەی ئیمەیڵ",
     "newDeviceLogin": "چوونەژوورەوەی نوێ بینرا",
-    "suspiciousActivity": "ئاگادارکردنەوەی ئەمنیەت: چالاکی مەترسیدار بینرا"
+    "suspiciousActivity": "ئاگادارکردنەوەی ئەمنیەت: چالاکی مەترسیدار بینرا",
+    "paymentReceived": "پارەدان وەرگیرا",
+    "bookingCancelled": "حجز هەڵوەشێنرایەوە"
   },
   "content": {
     "newLoginAlert": "ئاگادارکردنەوەی چوونەژوورەوەی نوێ",

@@ -1,8 +1,8 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { DataSource, SelectQueryBuilder } from 'typeorm';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
 import { createPaginatedResponse, PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
 import { applyIlikeSearch } from '../../../common/utils/ilike-escape.util';
@@ -10,8 +10,9 @@ import { isPostgresUniqueViolation } from '../../../common/utils/error.util';
 import { TenantScopedManager } from '../../../common/utils/tenant-scoped-manager';
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import { BookingStatus } from '../../bookings/domain/enums/booking-status.enum';
+import { getTenantTimeZone } from '../../bookings/domain/utils/booking-schedule.helper';
 import { computeBookingWindow } from '../../bookings/domain/utils/booking-window.util';
-import { WalletService } from '../../finance/application/wallet.service';
+import { WALLET_PORT, type WalletPort } from '../../finance/application/ports/wallet.port';
 import { TaskStatus } from '../../tasks/domain/enums/task-status.enum';
 import { Role } from '../../users/domain/enums/role.enum';
 import { UsersService } from '../../users/application/users.service';
@@ -34,7 +35,7 @@ export class HrService {
 
   constructor(
     private readonly profileRepository: ProfileRepository,
-    private readonly walletService: WalletService,
+    @Inject(WALLET_PORT) private readonly walletService: WalletPort,
     private readonly auditService: AuditPublisher,
     private readonly dataSource: DataSource,
     private readonly usersService: UsersService,
@@ -90,6 +91,7 @@ export class HrService {
             userId: createdUser.id,
             firstName: savedProfile.firstName,
             lastName: savedProfile.lastName,
+            baseSalary: savedProfile.baseSalary,
             flow: 'create_staff',
           },
         });
@@ -110,11 +112,10 @@ export class HrService {
 
   async getAvailabilityWindows(query: AvailabilityQueryDto): Promise<AvailabilityWindowDto[]> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-
-    const filterByUser = query.userId ? 'AND rows.user_id = $4' : '';
-    const params = query.userId
-      ? [tenantId, query.start, query.end, query.userId, BookingStatus.CANCELLED, TaskStatus.CANCELLED]
-      : [tenantId, query.start, query.end, BookingStatus.CANCELLED, TaskStatus.CANCELLED];
+    const { filterByUser, params, bookingStatusIdx, taskStatusIdx } = this.buildAvailabilityQueryParams(
+      tenantId,
+      query,
+    );
 
     type AvailabilityRawRow = {
       user_id: string;
@@ -148,8 +149,8 @@ export class HrService {
         WHERE ta.tenant_id = $1
           AND booking.event_date >= $2
           AND booking.event_date <= $3
-          AND booking.status != $${query.userId ? '5' : '4'}
-          AND task.status != $${query.userId ? '6' : '5'}
+          AND booking.status != $${bookingStatusIdx}
+          AND task.status != $${taskStatusIdx}
           AND booking.start_time IS NOT NULL
           AND booking.duration_minutes > 0
 
@@ -172,8 +173,8 @@ export class HrService {
           AND task.assigned_user_id IS NOT NULL
           AND booking.event_date >= $2
           AND booking.event_date <= $3
-          AND booking.status != $${query.userId ? '5' : '4'}
-          AND task.status != $${query.userId ? '6' : '5'}
+          AND booking.status != $${bookingStatusIdx}
+          AND task.status != $${taskStatusIdx}
           AND booking.start_time IS NOT NULL
           AND booking.duration_minutes > 0
       ) rows
@@ -184,6 +185,7 @@ export class HrService {
       params,
     );
 
+    const timeZone = await getTenantTimeZone(this.dataSource.manager, tenantId);
     const windowsByAssignment = new Map<string, AvailabilityWindowDto>();
 
     for (const row of rawRows) {
@@ -192,7 +194,12 @@ export class HrService {
         continue;
       }
 
-      const window = computeBookingWindow(new Date(row.event_date), row.start_time, Number(row.duration_minutes));
+      const window = computeBookingWindow(
+        new Date(row.event_date),
+        row.start_time,
+        Number(row.duration_minutes),
+        timeZone,
+      );
       windowsByAssignment.set(key, {
         userId: row.user_id,
         bookingId: row.booking_id,
@@ -260,7 +267,7 @@ export class HrService {
     }
   }
 
-  async findAllProfiles(query: PaginationDto = new PaginationDto()): Promise<Profile[]> {
+  async findAllProfiles(query: CombinedPaginationDto = new CombinedPaginationDto()): Promise<Profile[]> {
     const profiles = await this.profileRepository.find({
       skip: query.getSkip(),
       take: query.getTake(),
@@ -314,10 +321,6 @@ export class HrService {
   }
 
   private applyProfileFilters(qb: SelectQueryBuilder<Profile>, filter: ProfileFilterDto): void {
-    if (filter.status) {
-      qb.andWhere('profile.status = :status', { status: filter.status });
-    }
-
     if (filter.department) {
       qb.andWhere('profile.department = :department', { department: filter.department });
     }
@@ -327,7 +330,19 @@ export class HrService {
     }
 
     if (filter.search) {
-      applyIlikeSearch(qb, ['profile.firstName', 'profile.lastName', 'profile.employeeId'], filter.search);
+      applyIlikeSearch(
+        qb,
+        ["CONCAT_WS(' ', profile.firstName, profile.lastName)", 'profile.jobTitle', 'profile.phone'],
+        filter.search,
+        {
+          phoneColumns: ['profile.phone'],
+          related: [
+            (match) =>
+              `EXISTS (SELECT 1 FROM users su
+                WHERE su.id = profile.userId AND su.tenant_id = profile.tenantId AND ${match(['su.email'])})`,
+          ],
+        },
+      );
     }
   }
 
@@ -373,13 +388,14 @@ export class HrService {
     return profile;
   }
 
-  async softDeleteProfileByUserId(userId: string): Promise<void> {
+  async softDeleteProfileByUserId(userId: string, deletedBy?: string): Promise<void> {
     // Use findOne without throwing if not found, as this might be called asynchronously
     const profile = await this.profileRepository.findOne({
       where: { userId },
     });
 
     if (profile) {
+      profile.deletedBy = deletedBy ?? null;
       await this.profileRepository.softRemove(profile);
       await this.auditService.log({
         action: 'DELETE',
@@ -397,6 +413,10 @@ export class HrService {
       lastName: profile.lastName,
       baseSalary: profile.baseSalary,
       jobTitle: profile.jobTitle,
+      hireDate: profile.hireDate,
+      // Masked by the audit log; kept here so that a change of account leaves a trace.
+      bankAccount: profile.bankAccount,
+      phone: profile.phone,
       emergencyContactName: profile.emergencyContactName,
       emergencyContactPhone: profile.emergencyContactPhone,
       address: profile.address,
@@ -407,6 +427,103 @@ export class HrService {
       contractType: profile.contractType,
     };
 
+    this.applyProfileUpdates(profile, dto);
+    const savedProfile = await this.profileRepository.save(profile);
+
+    if (Object.values(dto).some((value) => value !== undefined)) {
+      await this.auditService.log({
+        action: 'UPDATE',
+        entityName: 'Profile',
+        entityId: id,
+        oldValues,
+        newValues: dto,
+      });
+    }
+
+    return savedProfile;
+  }
+
+  async deleteProfile(id: string, deletedBy?: string): Promise<void> {
+    const profile = await this.findProfileById(id);
+    profile.deletedBy = deletedBy ?? null;
+    await this.profileRepository.softRemove(profile);
+
+    await this.auditService.log({
+      action: 'DELETE',
+      entityName: 'Profile',
+      entityId: id,
+      oldValues: {
+        userId: profile.userId,
+        firstName: profile.firstName,
+        lastName: profile.lastName,
+      },
+      newValues: { deletedBy: deletedBy ?? null },
+    });
+  }
+
+  async restoreProfile(id: string): Promise<Profile> {
+    const profile = await this.profileRepository.findOneWithDeleted({ where: { id } });
+    if (!profile?.deletedAt) {
+      throw new NotFoundException('hr.profile_not_found');
+    }
+
+    if (await this.profileRepository.findOne({ where: { userId: profile.userId } })) {
+      throw new ConflictException('hr.profile_restore_conflict');
+    }
+
+    try {
+      await this.profileRepository.restore({ id });
+    } catch (error) {
+      // A profile created since the check: only one active profile per user is allowed.
+      if (isPostgresUniqueViolation(error)) {
+        throw new ConflictException('hr.profile_restore_conflict');
+      }
+      throw error;
+    }
+    profile.deletedAt = null;
+    profile.deletedBy = null;
+    await this.profileRepository.save(profile);
+
+    await this.auditService.log({
+      action: 'RESTORE',
+      entityName: 'Profile',
+      entityId: id,
+      newValues: { restored: true },
+    });
+
+    return this.findProfileById(id);
+  }
+
+  async findDeletedProfiles(limit = 50): Promise<Profile[]> {
+    const profiles = await this.profileRepository
+      .createQueryBuilder('profile')
+      .withDeleted()
+      .andWhere('profile.deletedAt IS NOT NULL')
+      .orderBy('profile.deletedAt', 'DESC')
+      .take(limit)
+      .getMany();
+    await this.populateProfilesWithUsers(profiles);
+    return profiles;
+  }
+
+  private async populateProfilesWithUsers(profiles: Profile[]): Promise<void> {
+    if (!profiles.length) return;
+    const userIds = profiles.map((p) => p.userId);
+    const users = await this.usersService.findMany(userIds);
+
+    profiles.forEach((profile) => {
+      const user = users.find((u) => u.id === profile.userId);
+      if (!user) {
+        // Data-integrity edge case: the profile's owning user is missing (e.g. a race with
+        // UserDeletedHandler). Log so it's visible to ops, but don't fail the whole list —
+        // callers must treat `profile.user` as possibly undefined.
+        this.logger.warn(`Profile ${profile.id} references missing user ${profile.userId}`);
+      }
+      profile.user = user;
+    });
+  }
+
+  private applyProfileUpdates(profile: Profile, dto: UpdateProfileDto): void {
     if (dto.firstName !== undefined) profile.firstName = dto.firstName;
     if (dto.lastName !== undefined) profile.lastName = dto.lastName;
     if (dto.jobTitle !== undefined) profile.jobTitle = dto.jobTitle;
@@ -422,58 +539,30 @@ export class HrService {
     if (dto.department !== undefined) profile.department = dto.department;
     if (dto.team !== undefined) profile.team = dto.team;
     if (dto.contractType !== undefined) profile.contractType = dto.contractType;
-    const savedProfile = await this.profileRepository.save(profile);
+  }
 
-    // Only log if there are meaningful changes
-    if (
-      dto.baseSalary !== undefined ||
-      dto.firstName ||
-      dto.lastName ||
-      dto.jobTitle ||
-      dto.emergencyContactName ||
-      dto.emergencyContactPhone ||
-      dto.address ||
-      dto.city ||
-      dto.country ||
-      dto.department ||
-      dto.team ||
-      dto.contractType
-    ) {
-      await this.auditService.log({
-        action: 'UPDATE',
-        entityName: 'Profile',
-        entityId: id,
-        oldValues,
-        newValues: dto,
-      });
+  private buildAvailabilityQueryParams(
+    tenantId: string,
+    query: AvailabilityQueryDto,
+  ): {
+    filterByUser: string;
+    params: unknown[];
+    bookingStatusIdx: string;
+    taskStatusIdx: string;
+  } {
+    if (query.userId) {
+      return {
+        filterByUser: 'AND rows.user_id = $4',
+        params: [tenantId, query.start, query.end, query.userId, BookingStatus.CANCELLED, TaskStatus.CANCELLED],
+        bookingStatusIdx: '5',
+        taskStatusIdx: '6',
+      };
     }
-
-    return savedProfile;
-  }
-
-  async deleteProfile(id: string): Promise<void> {
-    const profile = await this.findProfileById(id);
-    await this.profileRepository.remove(profile);
-
-    await this.auditService.log({
-      action: 'DELETE',
-      entityName: 'Profile',
-      entityId: id,
-      oldValues: {
-        userId: profile.userId,
-        firstName: profile.firstName,
-        lastName: profile.lastName,
-      },
-    });
-  }
-
-  private async populateProfilesWithUsers(profiles: Profile[]): Promise<void> {
-    if (!profiles.length) return;
-    const userIds = profiles.map((p) => p.userId);
-    const users = await this.usersService.findMany(userIds);
-
-    profiles.forEach((profile) => {
-      profile.user = users.find((u) => u.id === profile.userId);
-    });
+    return {
+      filterByUser: '',
+      params: [tenantId, query.start, query.end, BookingStatus.CANCELLED, TaskStatus.CANCELLED],
+      bookingStatusIdx: '4',
+      taskStatusIdx: '5',
+    };
   }
 }

@@ -16,7 +16,7 @@ initializeTransactionalContext();
 
 import { NestFactory } from '@nestjs/core';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import * as readline from 'readline';
+import * as readline from 'node:readline';
 import type { Repository } from 'typeorm';
 import { AppModule } from '../app.module';
 import { PasswordHashService } from '../common/services/password-hash.service';
@@ -31,6 +31,14 @@ const rl = readline.createInterface({
 
 function question(query: string): Promise<string> {
   return new Promise((resolve) => rl.question(query, resolve));
+}
+
+function isValidEmail(email: string): boolean {
+  const at = email.indexOf('@');
+  if (at <= 0 || at !== email.lastIndexOf('@')) return false;
+  const domain = email.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  return dot > 0 && dot < domain.length - 1 && !/\s/.test(email);
 }
 
 async function bootstrap() {
@@ -55,8 +63,7 @@ async function bootstrap() {
       throw new Error('All fields are required');
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (!isValidEmail(email)) {
       throw new Error('Invalid email format');
     }
 

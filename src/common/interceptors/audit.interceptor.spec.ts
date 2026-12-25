@@ -9,6 +9,7 @@ import { AuditService } from '../../modules/audit/application/audit.service';
 import type { AuditOptions } from '../decorators/audit.decorator';
 import { TenantContextService } from '../services/tenant-context.service';
 import { AuditInterceptor } from './audit.interceptor';
+import { TEST_SECRETS } from '../../../test/secrets';
 
 describe('AuditInterceptor', () => {
   let interceptor: AuditInterceptor;
@@ -24,7 +25,7 @@ describe('AuditInterceptor', () => {
       'user-agent': 'Jest Test Agent',
     },
     ip: '127.0.0.1',
-    body: { name: 'Test', password: 'secret123' },
+    body: { name: 'Test', password: TEST_SECRETS.SANITIZER_SAMPLE },
     params: { id: 'user-123' },
     user: { sub: 'user-456' },
   };

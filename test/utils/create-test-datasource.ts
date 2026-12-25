@@ -1,28 +1,23 @@
 import { DataSource } from 'typeorm';
+import { addTransactionalDataSource } from 'typeorm-transactional';
+import { ALL_ENTITIES } from '../../src/database/data-source';
+import { readTestDbConfig } from './test-environment';
+
+let created = 0;
 
 /**
- * Creates a TypeORM DataSource configured for integration tests.
- *
- * Uses `extra: { allowExitOnIdle: true }` (pg@8.9+) so that the pg connection
- * pool does not hold the Node.js event loop open after `dataSource.destroy()`
- * is called. Without this, Jest's `forceExit` must kill the remaining idle-
- * timer handle, printing a "Force exiting Jest" notice on every integration run.
+ * A DataSource on the migrated database of this run, with every entity the application has.
+ * Registered with typeorm-transactional as in AppModule, because that changes how repositories find their manager.
  */
 export function createTestDataSource(): DataSource {
-  const dbConfig = globalThis.__DB_CONFIG__!;
-  return new DataSource({
-    type: 'postgres',
-    host: dbConfig.host,
-    port: dbConfig.port,
-    username: dbConfig.username,
-    password: dbConfig.password,
-    database: dbConfig.database,
-    entities: [__dirname + '/../../src/**/*.entity.ts'],
-    synchronize: false,
-    extra: {
-      // Prevents pg@8 pool from holding the event loop open when idle,
-      // allowing Jest to exit naturally without --forceExit.
-      allowExitOnIdle: true,
-    },
+  return addTransactionalDataSource({
+    // Not 'default', which AppModule would pick up as its own.
+    name: `test-${++created}`,
+    dataSource: new DataSource({
+      type: 'postgres',
+      ...readTestDbConfig(),
+      entities: ALL_ENTITIES,
+      synchronize: false,
+    }),
   });
 }

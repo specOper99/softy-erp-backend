@@ -2,7 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { getQueueToken } from '@nestjs/bullmq';
 import { EventEmitter } from 'node:events';
 import { WebhookRepository } from '../../../src/modules/webhooks/infrastructure/webhook.repository';
@@ -23,6 +23,7 @@ import { Webhook } from '../../../src/modules/webhooks/domain/entities/webhook.e
 import { WebhookDelivery } from '../../../src/modules/webhooks/domain/entities/webhook-delivery.entity';
 import { WebhookService } from '../../../src/modules/webhooks/application/webhooks.service';
 import type { WebhookEvent } from '../../../src/modules/webhooks/application/webhooks.types';
+import { createTestDataSource } from '../../utils/create-test-datasource';
 
 // Mock ConfigService
 const mockConfigService = {
@@ -110,37 +111,16 @@ describe('Webhook Delivery Integration', () => {
   let module: TestingModule;
   let webhookService: WebhookService;
   let dataSource: DataSource;
-  let _encryptionService: EncryptionService;
   let httpsRequestSpy: jest.SpiedFunction<typeof https.request>;
   let httpsRequestOutcomes: HttpsMockOutcome[];
   const tenantId = randomUUID();
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     module = await Test.createTestingModule({
       imports: [
-        TypeOrmModule.forRoot({
-          type: 'postgres',
-          host: dbConfig.host,
-          port: dbConfig.port,
-          username: dbConfig.username,
-          password: dbConfig.password,
-          database: dbConfig.database,
-          entities: [__dirname + '/../../../src/**/*.entity.ts'],
-          synchronize: false,
-        }),
+        TypeOrmModule.forRoot(createTestDataSource().options),
         TypeOrmModule.forFeature([Webhook, WebhookDelivery]),
       ],
       providers: [
@@ -162,8 +142,10 @@ describe('Webhook Delivery Integration', () => {
       ],
     }).compile();
 
+    // The encryption key is derived on init.
+    await module.init();
+
     webhookService = module.get<WebhookService>(WebhookService);
-    _encryptionService = module.get<EncryptionService>(EncryptionService);
   });
 
   afterAll(async () => {

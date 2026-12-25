@@ -24,7 +24,7 @@ import type { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import type { CreateBookingDto } from '../api/dto';
 import { Booking } from '../domain/entities/booking.entity';
-import { ProcessingType } from '../domain/entities/processing-type.entity';
+import type { ProcessingType } from '../domain/entities/processing-type.entity';
 import { BookingStatus } from '../domain/enums/booking-status.enum';
 import { BookingRepository } from '../infrastructure/booking.repository';
 import { ProcessingTypeRepository } from '../infrastructure/processing-type.repository';
@@ -566,6 +566,9 @@ describe('BookingsService', () => {
         leftJoinAndMapMany: jest.fn().mockReturnThis(),
         getOne: jest.fn().mockResolvedValue(confirmedBooking),
       });
+      dataSource.transaction.mockImplementation((cb) =>
+        cb({ findOne: jest.fn().mockResolvedValue(confirmedBooking), save: jest.fn() }),
+      );
 
       await expect(service.update('b-confirmed', { taxRate: 15 }, mockAdminUser)).rejects.toThrow(BadRequestException);
     });
@@ -612,7 +615,7 @@ describe('BookingsService', () => {
       expect(catalogService.findPackageById).toHaveBeenCalledWith('pkg-2');
     });
 
-    it('allows non-draft workflow metadata updates for handover type and processing types', async () => {
+    it('rejects changed services on a non-draft booking but accepts the unchanged list being sent again', async () => {
       const confirmedBooking = createMockBooking({
         id: 'b-confirmed',
         tenantId: 'tenant-1',
@@ -628,37 +631,24 @@ describe('BookingsService', () => {
         getOne: jest.fn().mockResolvedValue(confirmedBooking),
       });
 
-      const mockFind = jest.fn().mockResolvedValue([mockProcessingType]);
-      const mockSave = jest.fn().mockImplementation((booking) => booking);
+      const mockSave = jest.fn().mockImplementation((_target, entity) => entity ?? _target);
       dataSource.transaction.mockImplementation((cb) =>
         cb({
-          findOne: jest.fn().mockResolvedValue({ ...confirmedBooking }),
-          find: mockFind,
+          findOne: jest
+            .fn()
+            .mockImplementation(() => Promise.resolve({ ...confirmedBooking, processingTypes: [mockProcessingType] })),
           save: mockSave,
         }),
       );
 
-      await service.update(
-        'b-confirmed',
-        {
-          processingTypeIds: ['pt-1'],
-        },
-        mockAdminUser,
+      await expect(service.update('b-confirmed', { processingTypeIds: ['pt-2'] }, mockAdminUser)).rejects.toThrow(
+        'booking.services_locked_after_confirm',
       );
+      expect(mockSave).not.toHaveBeenCalled();
 
-      expect(mockFind).toHaveBeenCalledWith(
-        ProcessingType,
-        expect.objectContaining({
-          where: expect.objectContaining({
-            tenantId: 'tenant-1',
-            id: expect.objectContaining({ _type: 'in', _value: ['pt-1'] }),
-          }),
-        }),
-      );
+      await service.update('b-confirmed', { processingTypeIds: ['pt-1'], notes: 'Bring lights' }, mockAdminUser);
       expect(mockSave).toHaveBeenCalledWith(
-        expect.objectContaining({
-          processingTypes: [mockProcessingType],
-        }),
+        expect.objectContaining({ notes: 'Bring lights', processingTypes: [mockProcessingType] }),
       );
     });
   });
@@ -818,19 +808,63 @@ describe('BookingsService', () => {
         leftJoinAndMapMany: jest.fn().mockReturnThis(),
         getOne: jest.fn().mockResolvedValue(draftBooking),
       });
-      bookingRepository.softRemove.mockResolvedValue(draftBooking);
+      const managerUpdate = jest.fn();
+      dataSource.transaction.mockImplementation((cb) =>
+        cb({
+          findOne: jest.fn().mockResolvedValue(draftBooking),
+          count: jest.fn().mockResolvedValue(0),
+          update: managerUpdate,
+        }),
+      );
 
       await service.remove('booking-del', 'duplicate booking', mockAdminUser);
 
       expect(auditService.log).toHaveBeenCalledWith(
         expect.objectContaining({
-          action: 'booking.delete',
+          action: 'DELETE',
           entityName: 'Booking',
           entityId: 'booking-del',
           userId: mockAdminUser.id,
           notes: 'duplicate booking',
         }),
       );
+      expect(managerUpdate).toHaveBeenCalledWith(
+        Booking,
+        { id: 'booking-del', tenantId: 'tenant-1' },
+        { deletedAt: expect.any(Date), deletedBy: mockAdminUser.id },
+      );
+    });
+
+    it.each([
+      ['a confirmed booking', { status: BookingStatus.CONFIRMED }, 0, 'booking.delete_requires_cancel'],
+      ['a draft with money paid', { amountPaid: 50 }, 0, 'booking.delete_requires_cancel'],
+      ['a draft with a ledger entry', {}, 1, 'booking.delete_requires_cancel'],
+      ['a cancelled booking', { status: BookingStatus.CANCELLED }, 0, 'booking.cannot_delete_terminal'],
+    ])('refuses to delete %s', async (_name, overrides, transactions, error) => {
+      const managerUpdate = jest.fn();
+      dataSource.transaction.mockImplementation((cb) =>
+        cb({
+          findOne: jest.fn().mockResolvedValue(
+            createMockBooking({
+              status: BookingStatus.DRAFT,
+              amountPaid: 0,
+              refundAmount: 0,
+              ...overrides,
+            } as never),
+          ),
+          count: jest.fn().mockResolvedValue(transactions),
+          update: managerUpdate,
+        }),
+      );
+      bookingRepository.createQueryBuilder.mockReturnValue({
+        andWhere: jest.fn().mockReturnThis(),
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        leftJoinAndMapMany: jest.fn().mockReturnThis(),
+        getOne: jest.fn().mockResolvedValue(mockBooking),
+      });
+
+      await expect(service.remove('booking-123', undefined, mockAdminUser)).rejects.toThrow(error);
+      expect(managerUpdate).not.toHaveBeenCalled();
     });
   });
 

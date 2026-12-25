@@ -1,25 +1,14 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
 import { EmployeeWallet } from '../src/modules/finance/domain/entities/employee-wallet.entity';
 import { Profile } from '../src/modules/hr/domain/entities/profile.entity';
 import { MockPaymentGatewayService, PAYMENT_GATEWAY } from '../src/modules/hr/application/payment-gateway.service';
-import { MailService } from '../src/modules/mail/application/mail.service';
 import { User } from '../src/modules/users/domain/entities/user.entity';
 import { Role } from '../src/modules/users/domain/enums/role.enum';
+import { createE2eApp } from './utils/create-e2e-app';
 import { seedTestDatabase } from './utils/seed-data';
-
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
+import { TEST_SECRETS } from './secrets';
 
 describe('Payroll Load E2E Tests', () => {
   let app: INestApplication;
@@ -42,35 +31,13 @@ describe('Payroll Load E2E Tests', () => {
       }),
     };
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .overrideProvider(MockPaymentGatewayService)
-      .useValue(deterministicGateway)
-      .overrideProvider(PAYMENT_GATEWAY)
-      .useValue(deterministicGateway)
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: { enableImplicitConversion: true },
-      }),
+    app = await createE2eApp((builder) =>
+      builder
+        .overrideProvider(MockPaymentGatewayService)
+        .useValue(deterministicGateway)
+        .overrideProvider(PAYMENT_GATEWAY)
+        .useValue(deterministicGateway),
     );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
 
     dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
@@ -83,7 +50,7 @@ describe('Payroll Load E2E Tests', () => {
       .set('Host', tenantHost)
       .send({
         email: seedData.admin.email,
-        password: process.env.SEED_ADMIN_PASSWORD || 'softYERP123!',
+        password: process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK,
       });
 
     accessToken = loginResponse.body.data.accessToken;
@@ -144,8 +111,6 @@ describe('Payroll Load E2E Tests', () => {
     await profileRepo.save(profilesToCreate);
     await walletRepo.save(walletsToCreate);
 
-    console.log(`Seeded ${userCount} employees for payroll test`);
-
     // 2. Run Payroll
     const payrollRes = await request(app.getHttpServer())
       .post('/api/v1/hr/payroll/run')
@@ -154,14 +119,12 @@ describe('Payroll Load E2E Tests', () => {
 
     // 3. Verify
     const data = payrollRes.body.data;
-    // Should verify it processed at least the 110 users we created (plus any from seed)
-    expect(data.totalEmployees).toBeGreaterThanOrEqual(userCount);
+    // The 110 users created here at 1000 + 500, and the seeded staff member's 2000 salary.
+    expect(data).toMatchObject({ totalEmployees: userCount + 1, totalPayout: userCount * 1500 + 2000 });
 
     // Call DB directly to check correct state
     const wallets = await walletRepo.find({ where: { tenantId } });
     const outstandingBalances = wallets.filter((w) => Number(w.payableBalance) > 0);
     expect(outstandingBalances.length).toBe(0);
-
-    console.log(`Payroll processed ${data.totalEmployees} employees with total payout $${data.totalPayout}`);
   }, 120000); // Long timeout for bulk ops
 });

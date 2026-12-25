@@ -1,13 +1,15 @@
-import { PartialType } from '@nestjs/swagger';
-import { IsObject, IsOptional, IsUUID } from 'class-validator';
-import { CreateTenantDto } from './create-tenant.dto';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 
-export class UpdateTenantDto extends PartialType(CreateTenantDto) {
-  @IsUUID()
+/**
+ * What a studio admin may change about their own tenant. Plan, slug, parent and quotas belong
+ * to the platform side and must stay out of this DTO.
+ */
+export class UpdateStudioTenantDto {
+  @ApiPropertyOptional({ description: 'Studio display name' })
   @IsOptional()
-  parentTenantId?: string;
-
-  @IsObject()
-  @IsOptional()
-  quotas?: Record<string, number>;
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name?: string;
 }

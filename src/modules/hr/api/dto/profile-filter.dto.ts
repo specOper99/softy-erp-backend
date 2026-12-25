@@ -2,14 +2,8 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsOptional, IsString } from 'class-validator';
 import { CombinedPaginationDto } from '../../../../common/dto/combined-pagination.dto';
 import { ContractType } from '../../domain/enums/contract-type.enum';
-import { ProfileStatus } from '../../domain/enums/profile-status.enum';
 
 export class ProfileFilterDto extends CombinedPaginationDto {
-  @ApiPropertyOptional({ enum: ProfileStatus, description: 'Filter by profile status' })
-  @IsOptional()
-  @IsEnum(ProfileStatus)
-  status?: ProfileStatus;
-
   @ApiPropertyOptional({ description: 'Filter by department' })
   @IsOptional()
   @IsString()
@@ -20,7 +14,7 @@ export class ProfileFilterDto extends CombinedPaginationDto {
   @IsEnum(ContractType)
   contractType?: ContractType;
 
-  @ApiPropertyOptional({ description: 'Search in employee name or employee ID' })
+  @ApiPropertyOptional({ description: 'Search in employee name, job title, phone or email' })
   @IsOptional()
   @IsString()
   search?: string;

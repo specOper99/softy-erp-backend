@@ -16,5 +16,8 @@
   "category_has_children": "Cannot delete a category that has subcategories",
   "invoice_not_found": "Invoice with ID {id} was not found",
   "transaction_not_found": "Transaction with ID {id} was not found",
-  "recurring_not_found": "Recurring transaction not found"
+  "recurring_not_found": "Recurring transaction not found",
+  "booking_payment_requires_booking_endpoint": "Record payments and refunds for a booking from the booking itself, not as a manual transaction",
+  "payout_already_processed": "This payout was already processed. Refresh the page to see its current status",
+  "void_on_cancelled_booking": "This booking was cancelled and its payments were already reversed, so this entry cannot be voided again"
 }

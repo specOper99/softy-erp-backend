@@ -22,20 +22,15 @@ describe('OutboxFinancialConsumer', () => {
 
   let consumer: OutboxFinancialConsumer;
   let consumerInbox: { tryClaim: jest.Mock; recordProcessed: jest.Mock };
-  let metricsRepository: { insert: jest.Mock; increment: jest.Mock };
   let flagsService: { isEnabled: jest.Mock };
-  let manager: Record<string, never>;
+  let manager: { query: jest.Mock };
   let dataSource: { transaction: jest.Mock };
 
   beforeEach(() => {
-    manager = {};
+    manager = { query: jest.fn().mockResolvedValue([]) };
     consumerInbox = {
       tryClaim: jest.fn().mockResolvedValue(true),
       recordProcessed: jest.fn().mockResolvedValue(undefined),
-    };
-    metricsRepository = {
-      insert: jest.fn().mockResolvedValue(undefined),
-      increment: jest.fn().mockResolvedValue(undefined),
     };
     flagsService = {
       isEnabled: jest.fn().mockReturnValue(true),
@@ -44,12 +39,7 @@ describe('OutboxFinancialConsumer', () => {
       transaction: jest.fn(async (cb: (m: typeof manager) => Promise<void>) => cb(manager)),
     };
 
-    consumer = new OutboxFinancialConsumer(
-      dataSource as never,
-      consumerInbox as never,
-      metricsRepository as never,
-      flagsService as never,
-    );
+    consumer = new OutboxFinancialConsumer(dataSource as never, consumerInbox as never, flagsService as never);
 
     jest.spyOn(TenantContextService, 'run').mockImplementation(async (_tenantId, cb) => cb());
   });
@@ -63,13 +53,11 @@ describe('OutboxFinancialConsumer', () => {
 
     expect(flagsService.isEnabled).toHaveBeenCalledWith(DURABLE_FINANCIAL_EVENTS_FLAG, {}, true);
     expect(consumerInbox.tryClaim).toHaveBeenCalledWith(CONSUMER_NAME, paymentEnvelope.eventId, manager);
-    expect(metricsRepository.insert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tenantId: 'tenant-1',
-        date: '2030-01-01',
-        totalRevenue: 250,
-      }),
-    );
+    expect(manager.query).toHaveBeenCalledWith(expect.stringContaining('ON CONFLICT (tenant_id, date)'), [
+      'tenant-1',
+      '2030-01-01',
+      250,
+    ]);
     expect(consumerInbox.recordProcessed).toHaveBeenCalledWith(CONSUMER_NAME, paymentEnvelope.eventId, manager);
   });
 
@@ -81,12 +69,7 @@ describe('OutboxFinancialConsumer', () => {
       payload: { amount: 100 },
     });
 
-    expect(metricsRepository.insert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tenantId: 'tenant-1',
-        totalRevenue: -100,
-      }),
-    );
+    expect(manager.query).toHaveBeenCalledWith(expect.any(String), ['tenant-1', '2030-01-01', -100]);
   });
 
   it('skips metrics on inbox dedupe', async () => {
@@ -94,7 +77,7 @@ describe('OutboxFinancialConsumer', () => {
 
     await consumer.process(paymentEnvelope);
 
-    expect(metricsRepository.insert).not.toHaveBeenCalled();
+    expect(manager.query).not.toHaveBeenCalled();
     expect(consumerInbox.recordProcessed).not.toHaveBeenCalled();
   });
 
@@ -104,7 +87,7 @@ describe('OutboxFinancialConsumer', () => {
     await consumer.process(paymentEnvelope);
 
     expect(consumerInbox.tryClaim).not.toHaveBeenCalled();
-    expect(metricsRepository.insert).not.toHaveBeenCalled();
+    expect(manager.query).not.toHaveBeenCalled();
   });
 
   it('throws when tenantId is missing', async () => {

@@ -154,7 +154,10 @@ describe('FinancialReportController', () => {
         end: jest.fn(),
       } as unknown as Response;
 
-      await controller.getProfitAndLossPdf(new FinancialReportFilterDto(), mockRes);
+      const filter = new FinancialReportFilterDto();
+      await controller.getProfitAndLossPdf(filter, mockRes);
+
+      expect(reportGeneratorService.generatePnLPdf).toHaveBeenCalledWith(mockPnlData, filter);
 
       expect(mockRes.set).toHaveBeenCalledWith({
         'Content-Type': 'application/pdf',
@@ -198,7 +201,10 @@ describe('FinancialReportController', () => {
         end: jest.fn(),
       } as unknown as Response;
 
-      await controller.getRevenueByPackagePdf(new FinancialReportFilterDto(), mockRes);
+      const filter = new FinancialReportFilterDto();
+      await controller.getRevenueByPackagePdf(filter, mockRes);
+
+      expect(reportGeneratorService.generateRevenueByPackagePdf).toHaveBeenCalledWith(mockRevenueByPackage, filter);
 
       expect(mockRes.set).toHaveBeenCalledWith({
         'Content-Type': 'application/pdf',

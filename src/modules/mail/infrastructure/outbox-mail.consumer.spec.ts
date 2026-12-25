@@ -2,6 +2,7 @@ import { OutboxMailConsumer, CONSUMER_NAME } from './outbox-mail.consumer';
 import type { OutboxEventEnvelope } from '../../../common/events/outbox-envelope';
 import { DURABLE_MAIL_EVENTS_FLAG } from '../../../common/events/outbox-envelope';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { NotificationType } from '../../notifications/domain/enums/notification.enum';
 
 describe('OutboxMailConsumer', () => {
   const envelope: OutboxEventEnvelope = {
@@ -32,6 +33,8 @@ describe('OutboxMailConsumer', () => {
     sendPaymentReceipt: jest.Mock;
     sendTaskAssignment: jest.Mock;
   };
+  let usersService: { findByEmail: jest.Mock };
+  let notificationsService: { shouldSendEmail: jest.Mock };
   let flagsService: { isEnabled: jest.Mock };
   let manager: Record<string, never>;
   let dataSource: { transaction: jest.Mock };
@@ -49,6 +52,8 @@ describe('OutboxMailConsumer', () => {
       sendPaymentReceipt: jest.fn().mockResolvedValue(undefined),
       sendTaskAssignment: jest.fn().mockResolvedValue({ success: true, email: 'emp@example.com' }),
     };
+    usersService = { findByEmail: jest.fn().mockResolvedValue({ id: 'employee-1' }) };
+    notificationsService = { shouldSendEmail: jest.fn().mockResolvedValue(true) };
     flagsService = {
       isEnabled: jest.fn().mockReturnValue(true),
     };
@@ -60,6 +65,8 @@ describe('OutboxMailConsumer', () => {
       dataSource as never,
       consumerInbox as never,
       mailService as never,
+      usersService as never,
+      notificationsService as never,
       flagsService as never,
     );
 
@@ -150,5 +157,47 @@ describe('OutboxMailConsumer', () => {
       }),
     );
     expect(consumerInbox.recordProcessed).toHaveBeenCalled();
+  });
+
+  describe('staff preferences', () => {
+    const taskAssigned: OutboxEventEnvelope = {
+      ...envelope,
+      eventType: 'TaskAssignedEvent',
+      payload: { taskId: 'task-1', employeeName: 'Sam', employeeEmail: 'sam@example.com', commission: 50 },
+    };
+
+    it('mails a task assignment when the employee wants it', async () => {
+      await consumer.process(taskAssigned);
+
+      expect(notificationsService.shouldSendEmail).toHaveBeenCalledWith('employee-1', NotificationType.TASK_ASSIGNED);
+      expect(mailService.sendTaskAssignment).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeEmail: 'sam@example.com' }),
+      );
+    });
+
+    it('sends nothing but completes the event when the employee turned it off', async () => {
+      notificationsService.shouldSendEmail.mockResolvedValue(false);
+
+      await consumer.process(taskAssigned);
+
+      expect(mailService.sendTaskAssignment).not.toHaveBeenCalled();
+      expect(consumerInbox.recordProcessed).toHaveBeenCalled();
+    });
+
+    it('asks each staff member about a rescheduled booking', async () => {
+      usersService.findByEmail.mockImplementation(async (email: string) => ({ id: email }));
+      notificationsService.shouldSendEmail.mockImplementation(async (id: string) => id === 'yes@example.com');
+
+      await consumer.process({
+        ...envelope,
+        eventType: 'BookingRescheduledEvent',
+        payload: { bookingId: 'booking-1', staffEmails: ['no@example.com', 'yes@example.com'] },
+      });
+
+      expect(mailService.sendBookingRescheduleNotification).toHaveBeenCalledTimes(1);
+      expect(mailService.sendBookingRescheduleNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeEmail: 'yes@example.com' }),
+      );
+    });
   });
 });

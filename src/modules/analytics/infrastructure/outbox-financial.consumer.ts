@@ -1,6 +1,6 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { format } from 'date-fns';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import {
   DURABLE_FINANCIAL_EVENTS_FLAG,
   isFinancialOutboxEventType,
@@ -9,8 +9,6 @@ import {
 import { FlagsService } from '../../../common/flags/flags.service';
 import { ConsumerInboxService } from '../../../common/services/consumer-inbox.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
-import { isDuplicateKeyError } from '../../../common/utils/error.util';
-import { DailyMetricsRepository } from './daily-metrics.repository';
 
 export const CONSUMER_NAME = 'outbox-financial-consumer';
 
@@ -30,7 +28,6 @@ export class OutboxFinancialConsumer {
   constructor(
     private readonly dataSource: DataSource,
     private readonly consumerInbox: ConsumerInboxService,
-    private readonly metricsRepository: DailyMetricsRepository,
     @Optional() private readonly flagsService?: FlagsService,
   ) {}
 
@@ -61,7 +58,7 @@ export class OutboxFinancialConsumer {
           return;
         }
 
-        await this.dispatchMetrics(tenantId, envelope);
+        await this.dispatchMetrics(manager, tenantId, envelope);
 
         await this.consumerInbox.recordProcessed(CONSUMER_NAME, envelope.eventId, manager);
         this.logger.log(`Outbox financial metrics applied for ${envelope.eventType} (${envelope.eventId})`);
@@ -69,38 +66,44 @@ export class OutboxFinancialConsumer {
     );
   }
 
-  private async dispatchMetrics(tenantId: string, envelope: OutboxEventEnvelope): Promise<void> {
+  private async dispatchMetrics(
+    manager: EntityManager,
+    tenantId: string,
+    envelope: OutboxEventEnvelope,
+  ): Promise<void> {
     const amount = asNumber(envelope.payload.amount);
     const dateStr = format(new Date(envelope.occurredAt), 'yyyy-MM-dd');
 
     switch (envelope.eventType) {
       case 'PaymentRecordedEvent':
-        await this.applyRevenueDelta(tenantId, dateStr, amount);
+        await this.applyRevenueDelta(manager, tenantId, dateStr, amount);
         return;
       case 'RefundRecordedEvent':
-        await this.applyRevenueDelta(tenantId, dateStr, -Math.abs(amount));
+        await this.applyRevenueDelta(manager, tenantId, dateStr, -Math.abs(amount));
         return;
       default:
         this.logger.warn(`No financial metrics mapping for ${envelope.eventType}`);
     }
   }
 
-  private async applyRevenueDelta(tenantId: string, date: string, totalRevenue: number): Promise<void> {
+  /**
+   * Runs on the inbox transaction, so the metric and the "processed" mark commit or roll back together.
+   * A single upsert is needed: a caught duplicate-key error would leave the transaction aborted.
+   */
+  private async applyRevenueDelta(
+    manager: EntityManager,
+    tenantId: string,
+    date: string,
+    totalRevenue: number,
+  ): Promise<void> {
     if (totalRevenue === 0) return;
 
-    try {
-      await this.metricsRepository.insert({
-        tenantId,
-        date,
-        bookingsCount: 0,
-        tasksCompletedCount: 0,
-        activeClientsCount: 0,
-        cancellationsCount: 0,
-        totalRevenue,
-      });
-    } catch (error: unknown) {
-      if (!isDuplicateKeyError(error)) throw error;
-      await this.metricsRepository.increment({ tenantId, date }, 'totalRevenue', totalRevenue);
-    }
+    await manager.query(
+      `INSERT INTO daily_metrics (tenant_id, date, total_revenue)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (tenant_id, date)
+       DO UPDATE SET total_revenue = daily_metrics.total_revenue + EXCLUDED.total_revenue, updated_at = now()`,
+      [tenantId, date, totalRevenue],
+    );
   }
 }

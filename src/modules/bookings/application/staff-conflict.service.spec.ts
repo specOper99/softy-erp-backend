@@ -1,31 +1,16 @@
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import type { MockRepository } from '../../../../test/helpers/mock-factories';
 import { createMockRepository, mockTenantContext } from '../../../../test/helpers/mock-factories';
-import type { ServicePackage } from '../../catalog/domain/entities/service-package.entity';
-import { ServicePackageRepository } from '../../catalog/infrastructure/service-package.repository';
-import type { ProcessingTypeEligibility } from '../../hr/domain/entities/processing-type-eligibility.entity';
-import { ProcessingTypeEligibilityRepository } from '../../hr/infrastructure/processing-type-eligibility.repository';
-import type { StaffAvailabilitySlot } from '../../hr/domain/entities/staff-availability-slot.entity';
-import { StaffAvailabilitySlotRepository } from '../../hr/infrastructure/staff-availability-slot.repository';
-import type { TaskAssignee } from '../../tasks/domain/entities/task-assignee.entity';
-import type { Task } from '../../tasks/domain/entities/task.entity';
-import { TaskAssigneeRepository } from '../../tasks/infrastructure/task-assignee.repository';
-import { TaskRepository } from '../../tasks/infrastructure/task.repository';
-import type { User } from '../../users/domain/entities/user.entity';
-import { UserRepository } from '../../users/infrastructure/user.repository';
-import { ProcessingTypeRepository } from '../infrastructure/processing-type.repository';
-import type { ProcessingType } from '../domain/entities/processing-type.entity';
+import { ServicePackage } from '../../catalog/domain/entities/service-package.entity';
+import { ProcessingTypeEligibility } from '../../hr/domain/entities/processing-type-eligibility.entity';
+import { StaffAvailabilitySlot } from '../../hr/domain/entities/staff-availability-slot.entity';
+import { TaskAssignee } from '../../tasks/domain/entities/task-assignee.entity';
+import { Task } from '../../tasks/domain/entities/task.entity';
+import { User } from '../../users/domain/entities/user.entity';
+import { Booking } from '../domain/entities/booking.entity';
+import { ProcessingType } from '../domain/entities/processing-type.entity';
 import { StaffConflictService } from './staff-conflict.service';
 
-type BusyAssignmentRecord = {
-  userId: string;
-  eventDate: Date | string;
-  startTime: string;
-  durationMinutes: number | string;
-};
-
-const createRawQueryBuilder = (rows: BusyAssignmentRecord[]) => {
+const createRawQueryBuilder = (rows: unknown[]) => {
   return {
     innerJoin: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
@@ -45,50 +30,37 @@ describe('StaffConflictService', () => {
   let taskAssigneeRepo: MockRepository<TaskAssignee>;
   let taskRepo: MockRepository<Task>;
   let availabilitySlotRepo: MockRepository<StaffAvailabilitySlot>;
+  let bookingRepo: MockRepository<Booking>;
 
-  beforeEach(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        StaffConflictService,
-        {
-          provide: ServicePackageRepository,
-          useValue: createMockRepository<ServicePackage>(),
-        },
-        {
-          provide: ProcessingTypeEligibilityRepository,
-          useValue: createMockRepository<ProcessingTypeEligibility>(),
-        },
-        {
-          provide: UserRepository,
-          useValue: createMockRepository<User>(),
-        },
-        {
-          provide: TaskAssigneeRepository,
-          useValue: createMockRepository<TaskAssignee>(),
-        },
-        {
-          provide: TaskRepository,
-          useValue: createMockRepository<Task>(),
-        },
-        {
-          provide: StaffAvailabilitySlotRepository,
-          useValue: createMockRepository<StaffAvailabilitySlot>(),
-        },
-        {
-          provide: ProcessingTypeRepository,
-          useValue: createMockRepository<ProcessingType>(),
-        },
-      ],
-    }).compile();
+  beforeEach(() => {
+    servicePackageRepo = createMockRepository<ServicePackage>();
+    processingTypeRepo = createMockRepository<ProcessingType>();
+    processingTypeEligibilityRepo = createMockRepository<ProcessingTypeEligibility>();
+    userRepo = createMockRepository<User>();
+    taskAssigneeRepo = createMockRepository<TaskAssignee>();
+    taskRepo = createMockRepository<Task>();
+    availabilitySlotRepo = createMockRepository<StaffAvailabilitySlot>();
+    bookingRepo = createMockRepository<Booking>();
 
-    service = module.get<StaffConflictService>(StaffConflictService);
-    servicePackageRepo = module.get(ServicePackageRepository);
-    processingTypeRepo = module.get(ProcessingTypeRepository);
-    processingTypeEligibilityRepo = module.get(ProcessingTypeEligibilityRepository);
-    userRepo = module.get(UserRepository);
-    taskAssigneeRepo = module.get(TaskAssigneeRepository);
-    taskRepo = module.get(TaskRepository);
-    availabilitySlotRepo = module.get(StaffAvailabilitySlotRepository);
+    const repositories = new Map<unknown, { findOne: jest.Mock; find: jest.Mock; createQueryBuilder: jest.Mock }>([
+      [ServicePackage, servicePackageRepo],
+      [ProcessingType, processingTypeRepo],
+      [ProcessingTypeEligibility, processingTypeEligibilityRepo],
+      [User, userRepo],
+      [TaskAssignee, taskAssigneeRepo],
+      [Task, taskRepo],
+      [StaffAvailabilitySlot, availabilitySlotRepo],
+      [Booking, bookingRepo],
+    ]);
+    const manager = {
+      findOne: (entity: unknown, options: unknown) => repositories.get(entity)!.findOne(options),
+      find: (entity: unknown, options: unknown) => repositories.get(entity)!.find(options),
+      createQueryBuilder: (entity: unknown, alias: string) => repositories.get(entity)!.createQueryBuilder(alias),
+      query: jest.fn((sql: string) => Promise.resolve(sql.includes('FROM tenants') ? [{ timezone: 'UTC' }] : [])),
+    };
+    service = new StaffConflictService({ manager } as never);
+    // Default: no other confirmed bookings
+    bookingRepo.createQueryBuilder.mockReturnValue(createRawQueryBuilder([]));
     // Default: no slots configured → falls back to schedule-unaware behaviour
     availabilitySlotRepo.find.mockResolvedValue([]);
 
@@ -217,6 +189,47 @@ describe('StaffConflictService', () => {
       eligibleCount: 1,
       busyCount: 0,
       availableCount: 1,
+    });
+  });
+
+  describe('staff that other confirmed bookings still need', () => {
+    const eventDate = new Date('2026-05-01T00:00:00.000Z');
+    const reserved = (startTime: string, requiredStaffCount: number, assignedCount: number) => ({
+      packageId: 'pkg-1',
+      requiredStaffCount,
+      assignedCount: String(assignedCount),
+      eventDate,
+      startTime,
+      durationMinutes: 60,
+    });
+
+    const checkWith = (rows: unknown[], staffIds = ['u-1', 'u-2']) => {
+      servicePackageRepo.findOne.mockResolvedValue({
+        id: 'pkg-1',
+        durationMinutes: 120,
+        requiredStaffCount: 1,
+      } as ServicePackage);
+      processingTypeRepo.find.mockResolvedValue([{ id: 'pt-1' } as ProcessingType]);
+      processingTypeEligibilityRepo.find.mockResolvedValue(
+        staffIds.map((userId) => ({ processingTypeId: 'pt-1', userId }) as ProcessingTypeEligibility),
+      );
+      userRepo.find.mockResolvedValue(staffIds.map((id) => ({ id }) as User));
+      taskAssigneeRepo.createQueryBuilder.mockReturnValue(createRawQueryBuilder([]));
+      taskRepo.createQueryBuilder.mockReturnValue(createRawQueryBuilder([]));
+      bookingRepo.createQueryBuilder.mockReturnValue(createRawQueryBuilder(rows));
+      return service.checkPackageStaffAvailability({ packageId: 'pkg-1', eventDate, startTime: '10:00' });
+    };
+
+    it('counts unfilled positions as busy, and filled ones not', async () => {
+      expect(await checkWith([reserved('10:30', 2, 0)])).toMatchObject({ ok: false, busyCount: 2 });
+      expect(await checkWith([reserved('10:30', 2, 1)])).toMatchObject({ ok: true, busyCount: 1 });
+      expect(await checkWith([reserved('10:30', 2, 2)])).toMatchObject({ ok: true, busyCount: 0 });
+    });
+
+    it('takes the busiest moment of bookings that follow each other, and the sum of those at the same time', async () => {
+      expect(await checkWith([reserved('10:00', 1, 0), reserved('11:00', 1, 0)])).toMatchObject({ busyCount: 1 });
+      expect(await checkWith([reserved('10:00', 1, 0), reserved('10:30', 1, 0)])).toMatchObject({ busyCount: 2 });
+      expect(await checkWith([reserved('09:00', 1, 0), reserved('12:00', 1, 0)])).toMatchObject({ busyCount: 0 });
     });
   });
 });

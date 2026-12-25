@@ -1,9 +1,9 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import Handlebars from 'handlebars';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { TenantAwareRepository } from '../../../common/repositories/tenant-aware.repository';
 import { CreateEmailTemplateDto, PreviewEmailTemplateDto, UpdateEmailTemplateDto } from '../api/dto';
-import { EmailTemplate } from '../domain/entities';
+import { EmailTemplate } from '../infrastructure/persistence/email-template.entity';
 
 /**
  * Service for managing email templates (CRUD operations).
@@ -16,7 +16,7 @@ export class EmailTemplatesService {
   /**
    * Find all email templates for the current tenant.
    */
-  async findAll(pagination: PaginationDto = new PaginationDto()): Promise<EmailTemplate[]> {
+  async findAll(pagination: CombinedPaginationDto = new CombinedPaginationDto()): Promise<EmailTemplate[]> {
     return this.emailTemplateRepository.find({
       order: { name: 'ASC' },
       skip: pagination.getSkip(),

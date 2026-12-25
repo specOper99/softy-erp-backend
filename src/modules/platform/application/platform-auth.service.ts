@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -6,6 +6,11 @@ import * as crypto from 'node:crypto';
 import { Repository } from 'typeorm';
 import { PasswordHashService } from '../../../common/services/password-hash.service';
 import { PlatformUser } from '../domain/entities/platform-user.entity';
+import {
+  hashRefreshToken,
+  revokeRefreshTokenFamily,
+  rotateRefreshToken,
+} from '../../auth/application/refresh-token-rotation';
 import { MFAService } from './mfa.service';
 import { PlatformAuthResponseDto, PlatformTokensDto } from '../api/dto';
 import { PlatformRefreshToken } from '../domain/entities/platform-refresh-token.entity';
@@ -17,6 +22,7 @@ export interface PlatformRequestContext {
 
 @Injectable()
 export class PlatformAuthService {
+  private readonly logger = new Logger(PlatformAuthService.name);
   readonly accessTokenExpiresIn: number;
   readonly refreshTokenExpiresInDays: number;
 
@@ -37,7 +43,17 @@ export class PlatformAuthService {
   async login(email: string, password: string, context?: PlatformRequestContext): Promise<PlatformAuthResponseDto> {
     const user = await this.platformUserRepository.findOne({
       where: { email: email.toLowerCase().trim() },
-      select: ['id', 'email', 'fullName', 'role', 'status', 'passwordHash', 'mfaEnabled'],
+      select: [
+        'id',
+        'email',
+        'fullName',
+        'role',
+        'status',
+        'passwordHash',
+        'mfaEnabled',
+        'failedLoginAttempts',
+        'lockedUntil',
+      ],
     });
 
     if (!user) {
@@ -48,8 +64,11 @@ export class PlatformAuthService {
       throw new UnauthorizedException('auth.account_deactivated');
     }
 
+    this.assertNotLockedOut(user);
+
     const isPasswordValid = await this.passwordHashService.verify(user.passwordHash, password);
     if (!isPasswordValid) {
+      await this.recordFailedLoginAttempt(user.id);
       throw new UnauthorizedException('auth.invalid_credentials');
     }
 
@@ -62,6 +81,8 @@ export class PlatformAuthService {
         accessToken: '',
       };
     }
+
+    await this.clearFailedLoginAttempts(user.id);
 
     const tokens = await this.generateTokens(user, context);
 
@@ -79,28 +100,44 @@ export class PlatformAuthService {
   }
 
   async refreshTokens(rawRefreshToken: string, context?: PlatformRequestContext): Promise<PlatformTokensDto> {
-    const tokenHash = this.hashToken(rawRefreshToken);
-    const storedToken = await this.refreshTokenRepository.findOne({
-      where: { tokenHash },
+    const key = this.configService.getOrThrow<string>('PLATFORM_JWT_SECRET');
+    const { manager } = this.refreshTokenRepository;
+
+    const outcome = await manager.transaction(async (transaction) => {
+      const rotation = await rotateRefreshToken(
+        transaction,
+        PlatformRefreshToken,
+        rawRefreshToken,
+        key,
+        (previous) => ({
+          expiresAt: this.getRefreshTokenExpiry(),
+          userAgent: context?.userAgent?.substring(0, 200) || previous.userAgent,
+          ipAddress: context?.ipAddress || previous.ipAddress,
+        }),
+      );
+      if (rotation.kind !== 'ok') return rotation;
+
+      const user = await transaction.findOne(PlatformUser, { where: { id: rotation.session.userId } });
+      if (!user || user.status !== 'active') {
+        throw new UnauthorizedException('auth.invalid_refresh_token');
+      }
+      return { kind: rotation.kind, user, refreshToken: rotation.refreshToken };
     });
 
-    if (!storedToken || !storedToken.isValid()) {
-      throw new UnauthorizedException('auth.invalid_refresh_token');
+    if (outcome.kind === 'ok') {
+      return {
+        accessToken: this.signAccessToken(outcome.user),
+        refreshToken: outcome.refreshToken,
+        expiresIn: this.accessTokenExpiresIn,
+      };
     }
 
-    const user = await this.platformUserRepository.findOne({
-      where: { id: storedToken.userId },
-    });
-
-    if (!user || user.status !== 'active') {
-      throw new UnauthorizedException('auth.invalid_refresh_token');
+    if (outcome.kind === 'reused') {
+      const { userId } = outcome.session;
+      const revoked = await revokeRefreshTokenFamily(this.refreshTokenRepository, rawRefreshToken, key, userId);
+      this.logger.warn({ message: 'Platform refresh token reuse detected; session family revoked', userId, revoked });
     }
-
-    // Revoke old token (rotation)
-    storedToken.isRevoked = true;
-    await this.refreshTokenRepository.save(storedToken);
-
-    return this.generateTokens(user, context);
+    throw new UnauthorizedException('auth.invalid_refresh_token');
   }
 
   async getSession(userId: string): Promise<{
@@ -161,21 +198,39 @@ export class PlatformAuthService {
 
     const user = await this.platformUserRepository.findOne({
       where: { id: userId },
-      select: ['id', 'email', 'fullName', 'role', 'status', 'mfaEnabled', 'mfaSecret'],
+      select: [
+        'id',
+        'email',
+        'fullName',
+        'role',
+        'status',
+        'mfaEnabled',
+        'mfaSecret',
+        'failedLoginAttempts',
+        'lockedUntil',
+      ],
     });
 
     if (!user || user.status !== 'active') {
       throw new UnauthorizedException('auth.invalid_user');
     }
 
+    this.assertNotLockedOut(user);
+
     if (!user.mfaEnabled || !user.mfaSecret) {
       throw new UnauthorizedException('auth.mfa_not_enabled');
     }
 
-    const isValid = this.mfaService.verifyToken(user.mfaSecret, code);
+    const isTotp = /^\d{6}$/.test(code);
+    const isValid = isTotp
+      ? this.mfaService.verifyToken(user.mfaSecret, code)
+      : await this.mfaService.useBackupCode(user.id, code);
     if (!isValid) {
-      throw new UnauthorizedException('auth.invalid_mfa_code');
+      await this.recordFailedLoginAttempt(user.id);
+      throw new UnauthorizedException(isTotp ? 'auth.invalid_mfa_code' : 'auth.invalid_recovery_code');
     }
+
+    await this.clearFailedLoginAttempts(user.id);
 
     return this.generateTokensForUser(userId, context);
   }
@@ -217,21 +272,47 @@ export class PlatformAuthService {
     );
   }
 
+  /** Throws if the account is currently locked out from repeated failed login/MFA attempts. */
+  private assertNotLockedOut(user: Pick<PlatformUser, 'lockedUntil'>): void {
+    if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
+      const remainingSecs = Math.ceil((user.lockedUntil.getTime() - Date.now()) / 1000);
+      throw new UnauthorizedException({
+        code: 'auth.account_locked_seconds',
+        args: { seconds: remainingSecs },
+      });
+    }
+  }
+
+  /**
+   * Counts a failure in one statement, so parallel guesses cannot be undercounted. A lock that
+   * has run out starts a fresh count instead of re-locking on the next typo.
+   */
+  private async recordFailedLoginAttempt(userId: string): Promise<void> {
+    const maxAttempts = this.configService.get<number>('LOCKOUT_MAX_ATTEMPTS', 5);
+    const lockoutDurationSeconds = this.configService.get<number>('LOCKOUT_DURATION_SECONDS', 1800);
+    const now = new Date();
+    const attempts = `CASE WHEN "locked_until" <= :now THEN 1 ELSE "failed_login_attempts" + 1 END`;
+
+    await this.platformUserRepository
+      .createQueryBuilder()
+      .update(PlatformUser)
+      .set({
+        failedLoginAttempts: () => attempts,
+        lockedUntil: () =>
+          `CASE WHEN "locked_until" > :now THEN "locked_until" WHEN (${attempts}) >= :maxAttempts THEN :lockedUntil ELSE NULL END`,
+      })
+      .where('id = :userId', { userId })
+      .setParameters({ now, maxAttempts, lockedUntil: new Date(now.getTime() + lockoutDurationSeconds * 1000) })
+      .execute();
+  }
+
+  /** Clears the failed-attempt counter and any lockout after a successful authentication. */
+  private async clearFailedLoginAttempts(userId: string): Promise<void> {
+    await this.platformUserRepository.update({ id: userId }, { failedLoginAttempts: 0, lockedUntil: null });
+  }
+
   private async generateTokens(user: PlatformUser, context?: PlatformRequestContext): Promise<PlatformTokensDto> {
-    const payload = {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-    };
-
-    const platformSecret = this.configService.getOrThrow<string>('PLATFORM_JWT_SECRET');
-
-    const accessToken = this.jwtService.sign(payload, {
-      secret: platformSecret,
-      expiresIn: this.accessTokenExpiresIn,
-      audience: 'platform',
-    });
-
+    const accessToken = this.signAccessToken(user);
     const refreshToken = this.generateRefreshToken();
     await this.storeRefreshToken(user.id, refreshToken, context);
 
@@ -242,12 +323,29 @@ export class PlatformAuthService {
     };
   }
 
+  private signAccessToken(user: PlatformUser): string {
+    return this.jwtService.sign(
+      { sub: user.id, email: user.email, role: user.role },
+      {
+        secret: this.configService.getOrThrow<string>('PLATFORM_JWT_SECRET'),
+        expiresIn: this.accessTokenExpiresIn,
+        audience: 'platform',
+      },
+    );
+  }
+
+  private getRefreshTokenExpiry(): Date {
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + this.refreshTokenExpiresInDays);
+    return expiresAt;
+  }
+
   private generateRefreshToken(): string {
     return crypto.randomBytes(64).toString('base64url');
   }
 
   private hashToken(token: string): string {
-    return crypto.createHash('sha256').update(token).digest('hex');
+    return hashRefreshToken(token);
   }
 
   private async storeRefreshToken(
@@ -256,8 +354,7 @@ export class PlatformAuthService {
     context?: PlatformRequestContext,
   ): Promise<PlatformRefreshToken> {
     const tokenHash = this.hashToken(token);
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + this.refreshTokenExpiresInDays);
+    const expiresAt = this.getRefreshTokenExpiry();
 
     const refreshToken = this.refreshTokenRepository.create({
       tokenHash,

@@ -14,7 +14,7 @@ const root = process.cwd();
 const migrationsDir = join(root, 'src', 'database', 'migrations');
 const configPath = join(root, 'scripts', 'ci', 'migration-policy.config.json');
 const migrationFilePattern = /^(\d+)-(.+)\.ts$/u;
-const migrationClassPattern = /export class\s+([A-Za-z0-9_]+)\s+implements\s+MigrationInterface/u;
+const migrationClassPattern = /export class\s+(\w+)\s+implements\s+MigrationInterface/u;
 
 function fail(message: string): never {
   console.error(message);
@@ -40,7 +40,7 @@ const seenGrandfatheredFiles = new Set<string>();
 const seenGrandfatheredMismatches = new Set<string>();
 
 for (const fileName of files) {
-  const match = fileName.match(migrationFilePattern);
+  const match = migrationFilePattern.exec(fileName);
   if (!match) {
     fail(`Migration file ${fileName} must match <timestamp>-<name>.ts.`);
   }
@@ -75,7 +75,7 @@ for (const fileName of files) {
   seenRawTimestamps.set(fileTimestamp, fileName);
 
   const contents = readFileSync(join(migrationsDir, fileName), 'utf8');
-  const classMatch = contents.match(migrationClassPattern);
+  const classMatch = migrationClassPattern.exec(contents);
   if (!classMatch?.[1]) {
     fail(`Migration file ${fileName} must export a class that implements MigrationInterface.`);
   }

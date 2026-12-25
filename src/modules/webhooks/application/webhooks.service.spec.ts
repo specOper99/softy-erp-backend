@@ -4,7 +4,7 @@ import { EncryptionService } from '../../../common/services/encryption.service';
 import { MetricsFactory } from '../../../common/services/metrics.factory';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { Webhook } from '../domain/entities/webhook.entity';
-import { WebhookDelivery } from '../domain/entities/webhook-delivery.entity';
+import { DeliveryStatus, WebhookDelivery } from '../domain/entities/webhook-delivery.entity';
 import { WebhookDeliveryRepository } from '../infrastructure/webhook-delivery.repository';
 import { WebhookRepository } from '../infrastructure/webhook.repository';
 import { WebhookService } from './webhooks.service';
@@ -66,19 +66,24 @@ describe('WebhookService Unit Tests', () => {
 
     webhookRepository = {
       create: jest.fn((dto) => dto as any),
-      save: jest.fn((entity) => Promise.resolve(entity)),
+      save: jest.fn((entity) => Promise.resolve({ id: 'wh-1', tenantId, ...entity })),
       findOne: jest.fn(),
+      find: jest.fn(),
+      remove: jest.fn((entity) => Promise.resolve(entity)),
       createQueryBuilder: jest.fn(),
     } as any;
 
     webhookDeliveryRepository = {
       create: jest.fn((dto) => {
         const delivery = new WebhookDelivery();
-        Object.assign(delivery, dto);
+        // The database fills attemptNumber when the row is saved.
+        Object.assign(delivery, { attemptNumber: 1 }, dto);
         delivery.id = '11111111-1111-1111-1111-111111111111';
         return delivery;
       }),
       save: jest.fn((entity) => Promise.resolve(entity)),
+      find: jest.fn(),
+      findOne: jest.fn(),
     } as any;
 
     encryptionService = {
@@ -131,7 +136,7 @@ describe('WebhookService Unit Tests', () => {
           secret: 'short',
           events: ['*'],
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toMatchObject({ status: 400, response: { code: 'webhooks.secret_length' } });
     });
 
     it('should successfully register a valid webhook', async () => {
@@ -335,17 +340,93 @@ describe('WebhookService Unit Tests', () => {
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('blocks delivery when webhook has no pinned IPs', async () => {
-      const webhook = {
+    const registeredWebhook = () => {
+      const webhook = new Webhook();
+      Object.assign(webhook, {
         id: 'wh-1',
         tenantId,
         url: 'https://example.com/hook',
         secret: 'enc_super-secret-key-32-chars-long-length',
-        events: ['booking.created'],
-      } as Webhook;
+        resolvedIps: ['1.1.1.1'],
+      });
       webhookRepository.findOne.mockResolvedValue(webhook);
+      return webhook;
+    };
+    const respondWith = (respond: (res: MockIncomingMessage) => void) => {
+      const connectedTo: string[] = [];
+      jest.spyOn(https, 'request').mockImplementation(((
+        options: https.RequestOptions,
+        callback: (res: MockIncomingMessage) => void,
+      ) => {
+        connectedTo.push(String(options.hostname));
+        const req = new MockClientRequest();
+        req.end = function () {
+          const res = new MockIncomingMessage(200, 'OK');
+          callback(res);
+          setImmediate(() => respond(res));
+          return this;
+        };
+        return req as any;
+      }) as typeof https.request);
+      return connectedTo;
+    };
 
-      await expect(service.deliverWebhook(webhook, event)).rejects.toThrow(BadRequestException);
+    it('keeps delivering after the receiver moves to other public addresses', async () => {
+      const connectedTo = respondWith((res) => res.emit('end'));
+      (lookup as jest.Mock).mockResolvedValue([{ address: '8.8.4.4', family: 4 }]);
+
+      await service.deliverWebhook(registeredWebhook(), event);
+
+      expect(connectedTo).toEqual(['8.8.4.4']);
+      expect(webhookDeliveryRepository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: DeliveryStatus.SUCCESS }),
+      );
+    });
+
+    it.each(['10.0.0.5', '127.0.0.1', '::', '::1', '64:ff9b::a00:5', '64:ff9b:1::a00:5', '::ffff:10.0.0.5'])(
+      'never connects when the name now points to %s, and records the failure',
+      async (address) => {
+        const connectedTo = respondWith((res) => res.emit('end'));
+        (lookup as jest.Mock).mockResolvedValue([{ address: '8.8.4.4' }, { address }]);
+
+        await expect(service.deliverWebhook(registeredWebhook(), event)).rejects.toThrow('webhooks.private_ip_denied');
+
+        expect(connectedTo).toEqual([]);
+        expect(webhookDeliveryRepository.save).toHaveBeenLastCalledWith(
+          expect.objectContaining({ status: DeliveryStatus.FAILED, errorMessage: 'webhooks.private_ip_denied' }),
+        );
+      },
+    );
+
+    it('records a failed DNS lookup instead of leaving the delivery pending', async () => {
+      (lookup as jest.Mock).mockRejectedValue(new Error('ENOTFOUND'));
+      await expect(service.deliverWebhook(registeredWebhook(), event)).rejects.toThrow('webhooks.dns_lookup_failed');
+      expect(webhookDeliveryRepository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: DeliveryStatus.FAILED, errorMessage: 'webhooks.dns_lookup_failed' }),
+      );
+    });
+
+    it('stops reading an oversized response', async () => {
+      const destroy = jest.fn();
+      respondWith((res) => {
+        Object.assign(res, { destroy });
+        res.emit('data', Buffer.alloc(6000, 'a'));
+        res.emit('data', Buffer.alloc(6000, 'b'));
+      });
+
+      await service.deliverWebhook(registeredWebhook(), event);
+
+      expect(destroy).toHaveBeenCalledTimes(1);
+      const saved = webhookDeliveryRepository.save.mock.lastCall![0] as WebhookDelivery;
+      expect(saved.responseBody).toHaveLength(10_000);
+    });
+
+    it('fails the delivery when the connection drops in the middle of the response', async () => {
+      respondWith((res) => res.emit('error', new Error('aborted')));
+      await expect(service.deliverWebhook(registeredWebhook(), event)).rejects.toThrow('aborted');
+      expect(webhookDeliveryRepository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: DeliveryStatus.FAILED }),
+      );
     });
 
     it('records failure for non-2xx responses', async () => {
@@ -381,6 +462,64 @@ describe('WebhookService Unit Tests', () => {
           errorMessage: expect.stringContaining('HTTP 500'),
         }),
       );
+    });
+  });
+
+  describe('CRUD management', () => {
+    it('lists webhooks for tenant', async () => {
+      webhookRepository.find.mockResolvedValue([]);
+      await service.listWebhooks();
+      expect(webhookRepository.find).toHaveBeenCalled();
+    });
+
+    it('rotates secret and returns plaintext once', async () => {
+      const webhook = new Webhook();
+      webhook.id = 'wh-rotate';
+      webhook.tenantId = tenantId;
+      webhook.secret = 'enc_old';
+      webhookRepository.findOne.mockResolvedValue(webhook);
+      const result = await service.rotateSecret('wh-rotate');
+      expect(result.secret.length).toBeGreaterThanOrEqual(32);
+      expect(encryptionService.encrypt).toHaveBeenCalled();
+      expect(result.webhook.secret).toMatch(/^enc_/);
+    });
+
+    it('lets an abandoned pending delivery be replayed, but not one that may still be running', async () => {
+      const webhook = new Webhook();
+      Object.assign(webhook, { id: 'wh-1', tenantId, url: 'https://example.com/hook', secret: 'enc_secret' });
+      webhookRepository.findOne.mockResolvedValue(webhook);
+      (lookup as jest.Mock).mockRejectedValue(new Error('ENOTFOUND'));
+      const pendingSince = (minutes: number) => {
+        const delivery = new WebhookDelivery();
+        Object.assign(delivery, {
+          status: DeliveryStatus.PENDING,
+          updatedAt: new Date(Date.now() - minutes * 60_000),
+          requestBody: { type: 'booking.created', tenantId },
+        });
+        webhookDeliveryRepository.findOne.mockResolvedValue(delivery);
+      };
+
+      pendingSince(1);
+      await expect(service.replayDelivery('del-2')).rejects.toThrow('webhooks.delivery_not_replayable');
+      pendingSince(60);
+      await expect(service.replayDelivery('del-2')).rejects.toThrow('webhooks.dns_lookup_failed');
+    });
+
+    it('rejects replay for successful deliveries', async () => {
+      const delivery = new WebhookDelivery();
+      delivery.id = 'del-1';
+      delivery.status = 'SUCCESS' as any;
+      webhookDeliveryRepository.findOne.mockResolvedValue(delivery);
+      await expect(service.replayDelivery('del-1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('deletes webhook after lookup', async () => {
+      const webhook = new Webhook();
+      webhook.id = 'wh-del';
+      webhook.tenantId = tenantId;
+      webhookRepository.findOne.mockResolvedValue(webhook);
+      await service.deleteWebhook('wh-del');
+      expect(webhookRepository.remove).toHaveBeenCalledWith(webhook);
     });
   });
 });

@@ -16,5 +16,7 @@
   "complete_no_assignee": "Cannot complete task: no user assigned",
   "not_assigned": "Task is not assigned",
   "modify_forbidden": "Not allowed to modify this task",
-  "invalid_due_date_filter": "Invalid due date filter value. Use ISO 8601 date format."
+  "invalid_due_date_filter": "Invalid due date filter value. Use ISO 8601 date format.",
+  "cannot_change_assignment_status": "Cannot change who is assigned: task status is {status}",
+  "staff_time_conflict": "This user is on another booking or on leave at that time"
 }

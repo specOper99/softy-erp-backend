@@ -34,7 +34,7 @@ export class TransactionReversalAndRelaxXor20260501000000 implements MigrationIn
 
     // 2. Re-add as "at most one" — zero is now allowed.
     // NOTE: purchase_invoice_id is excluded from this constraint until its FK column is added.
-    // TODO: extend this constraint once purchase_invoice_id FK migration is applied.
+    // Follow-up: extend this constraint once purchase_invoice_id FK migration is applied.
     await queryRunner.query(`
       DO $$
       BEGIN

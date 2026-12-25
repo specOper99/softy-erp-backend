@@ -49,6 +49,7 @@ import {
   RecordPaymentDto,
   RefundBookingDto,
   RescheduleBookingDto,
+  RestoreBookingDto,
   UpdateBookingDto,
 } from './dto';
 import { BookingStatus } from '../domain/enums/booking-status.enum';
@@ -159,6 +160,14 @@ export class BookingsController {
     return this.bookingExportService.exportBookingsToCSV(res, filters);
   }
 
+  @Get('deleted')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'List recently soft-deleted bookings (admin trash)' })
+  @ApiOkResponse({ description: 'Soft-deleted bookings', type: BookingResponseDto, isArray: true })
+  findDeleted() {
+    return this.bookingsService.findDeleted();
+  }
+
   @Get('availability')
   @Roles(Role.ADMIN, Role.OPS_MANAGER)
   @ApiOperation({
@@ -199,20 +208,33 @@ export class BookingsController {
   @ApiResponse({ status: 403, description: 'Forbidden - Insufficient permissions' })
   @ApiResponse({ status: 404, description: 'bookings.not_found' })
   update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBookingDto, @CurrentUser() user: User) {
+    if (dto.skipAvailabilityCheck && user.role !== Role.ADMIN && user.role !== Role.OPS_MANAGER) {
+      throw new ForbiddenException('booking.skip_availability_admin_only');
+    }
     return this.bookingsService.update(id, dto, user);
   }
 
   @Delete(':id')
   @Roles(Role.ADMIN)
-  @ApiOperation({ summary: 'Delete booking (only DRAFT, Admin only)' })
+  @ApiOperation({ summary: 'Soft-delete booking (Admin only; recoverable)' })
   @ApiParam({ name: 'id', description: 'Booking UUID' })
-  @ApiResponse({ status: 200, description: 'Booking deleted' })
+  @ApiResponse({ status: 200, description: 'Booking soft-deleted' })
   @ApiResponse({ status: 400, description: 'Bad Request - Cannot delete non-draft booking' })
   @ApiResponse({ status: 401, description: 'common.unauthorized_plain' })
   @ApiResponse({ status: 403, description: 'Forbidden - Insufficient permissions' })
   @ApiResponse({ status: 404, description: 'bookings.not_found' })
   remove(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DeleteWithReasonDto, @CurrentUser() user: User) {
     return this.bookingsService.remove(id, dto.reason, user);
+  }
+
+  @Post(':id/restore')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Restore a soft-deleted booking (Admin only)' })
+  @ApiParam({ name: 'id', description: 'Booking UUID' })
+  @ApiOkResponse({ description: 'Booking restored', type: BookingResponseDto })
+  @ApiBody({ type: RestoreBookingDto, required: false })
+  restore(@Param('id', ParseUUIDPipe) id: string, @Body() dto: RestoreBookingDto) {
+    return this.bookingsService.restore(id, dto?.skipAvailabilityCheck ?? false);
   }
 
   @Patch(':id/confirm')
@@ -324,8 +346,12 @@ export class BookingsController {
   @ApiBody({ type: MarkBookingPaidDto, required: false })
   @ApiResponse({ status: 200, description: 'Booking marked as paid' })
   @ApiResponse({ status: 400, description: 'Booking is already fully paid' })
-  markPaid(@Param('id', ParseUUIDPipe) id: string, @Body() dto: MarkBookingPaidDto = {}, @CurrentUser() user: User) {
-    return this.bookingsPaymentsService.markAsPaid(id, dto, user);
+  markPaid(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: MarkBookingPaidDto | undefined,
+    @CurrentUser() user: User,
+  ) {
+    return this.bookingsPaymentsService.markAsPaid(id, dto ?? {}, user);
   }
 
   @Post(':id/refunds')

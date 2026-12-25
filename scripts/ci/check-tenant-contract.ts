@@ -37,13 +37,25 @@ const RAW_REPOSITORY_ALLOWLIST = [
     value: 'src/common/services/outbox-relay.service.ts',
     reason: 'Outbox relay is a global publisher loop and intentionally uses raw outbox repository access.',
   },
+  {
+    kind: 'pathExact',
+    value: 'src/common/services/soft-delete-retention.service.ts',
+    reason:
+      'Retention sweeper is cross-tenant by design (hard-purge past retention window); cannot use TenantAwareRepository.',
+  },
 ] as const;
 
 // File-path specific allowlist for RAW_REPOSITORY_IN_TENANT_MODULE violations
 // These are exceptional cases that require explicit rationale and CI approval.
 // TEMP baseline entries have been fully remediated — keep empty unless a new
 // documented exception is approved in review.
-const FILE_PATH_ALLOWLIST: { path: string; reason: string }[] = [];
+const FILE_PATH_ALLOWLIST: { path: string; reason: string }[] = [
+  {
+    path: 'src/common/services/soft-delete-retention.service.ts',
+    reason:
+      'System soft-delete retention sweeper is intentionally cross-tenant: it hard-purges expired soft-deleted Client/Profile/Booking rows after RETENTION_DAYS. Uses TypeORM repositories with withDeleted; not request-scoped ALS tenant work.',
+  },
+];
 
 const SKIP_TENANT_EXPLICIT_CONTEXT_ALLOWLIST = new Set([
   'src/modules/health/api/health.controller.ts',
@@ -222,26 +234,25 @@ function shouldCheckTenantIdFromRequest(file: string): boolean {
   return !isInGlobalAllowlistModule(file);
 }
 
+function matchesRawRepositoryAllowlistEntry(
+  entry: (typeof RAW_REPOSITORY_ALLOWLIST)[number],
+  file: string,
+  entityName?: string,
+): boolean {
+  if (entry.kind === 'entity') {
+    return Boolean(entityName && entry.value === entityName);
+  }
+  if (entry.kind === 'pathPrefix') {
+    return file.startsWith(entry.value);
+  }
+  return file === entry.value;
+}
+
 function isRawRepositoryAllowlisted(file: string, entityName?: string): boolean {
-  for (const entry of RAW_REPOSITORY_ALLOWLIST) {
-    if (entry.kind === 'entity' && entityName && entry.value === entityName) {
-      return true;
-    }
-    if (entry.kind === 'pathPrefix' && file.startsWith(entry.value)) {
-      return true;
-    }
-    if (entry.kind === 'pathExact' && file === entry.value) {
-      return true;
-    }
+  if (RAW_REPOSITORY_ALLOWLIST.some((entry) => matchesRawRepositoryAllowlistEntry(entry, file, entityName))) {
+    return true;
   }
-
-  for (const entry of FILE_PATH_ALLOWLIST) {
-    if (file === entry.path) {
-      return true;
-    }
-  }
-
-  return false;
+  return FILE_PATH_ALLOWLIST.some((entry) => file === entry.path);
 }
 
 function shouldCheckRawRepositoryContract(file: string): boolean {
@@ -275,7 +286,7 @@ function collectTenantOwnedEntities(files: string[]): Set<string> {
       continue;
     }
 
-    const classMatches = content.matchAll(/export\s+class\s+([A-Za-z0-9_]+)/g);
+    const classMatches = content.matchAll(/export\s+class\s+(\w+)/g);
     for (const match of classMatches) {
       if (match[1]) {
         tenantOwned.add(match[1]);
@@ -304,13 +315,35 @@ function getLineNumberForIndex(fileContent: string, index: number): number {
   return line;
 }
 
+function findBalancedBraceEnd(fileContent: string, openBraceIndex: number): number | null {
+  let depth = 0;
+  for (let i = openBraceIndex; i < fileContent.length; i += 1) {
+    const ch = fileContent[i];
+    if (ch === '{') {
+      depth += 1;
+      continue;
+    }
+    if (ch !== '}') {
+      continue;
+    }
+    depth -= 1;
+    if (depth === 0) {
+      return i;
+    }
+  }
+  return null;
+}
+
 function findMethodSpan(
   fileContent: string,
   methodName: string,
 ): { startIndex: number; openBraceIndex: number; endIndex: number } | null {
-  const signatureRegex = new RegExp(`^\\s*(?:public|private|protected\\s+)?(?:async\\s+)?${methodName}\\s*\\(`, 'm');
+  const signatureRegex = new RegExp(
+    String.raw`^\s*(?:public|private|protected\s+)?(?:async\s+)?` + methodName + String.raw`\s*\(`,
+    'm',
+  );
   const signatureMatch = signatureRegex.exec(fileContent);
-  if (!signatureMatch || signatureMatch.index === undefined) {
+  if (signatureMatch?.index === undefined) {
     return null;
   }
 
@@ -320,20 +353,12 @@ function findMethodSpan(
     return null;
   }
 
-  let depth = 0;
-  for (let i = openBraceIndex; i < fileContent.length; i += 1) {
-    const ch = fileContent[i];
-    if (ch === '{') {
-      depth += 1;
-    } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return { startIndex, openBraceIndex, endIndex: i };
-      }
-    }
+  const endIndex = findBalancedBraceEnd(fileContent, openBraceIndex);
+  if (endIndex === null) {
+    return null;
   }
 
-  return null;
+  return { startIndex, openBraceIndex, endIndex };
 }
 
 function findSkipTenantExplicitContextFindings(relPath: string, fileContent: string, lines: string[]): Finding[] {
@@ -397,12 +422,12 @@ function resolveSkipTenantDecoratorTarget(
       continue;
     }
 
-    const classMatch = trimmed.match(/^(?:export\s+)?class\s+([A-Za-z0-9_]+)/);
+    const classMatch = /^(?:export\s+)?class\s+(\w+)/.exec(trimmed);
     if (classMatch?.[1]) {
       return { type: 'class', name: classMatch[1] };
     }
 
-    const methodMatch = trimmed.match(/^(?:public\s+|private\s+|protected\s+)?(?:async\s+)?([A-Za-z0-9_]+)\s*\(/);
+    const methodMatch = /^(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(\w+)\s*\(/.exec(trimmed);
     if (methodMatch?.[1]) {
       return { type: 'method', name: methodMatch[1] };
     }
@@ -461,6 +486,16 @@ function findSkipTenantFindings(relPath: string, lines: string[]): Finding[] {
   return findings;
 }
 
+/** Detect `{ tenantId } = dto|body|query` without nested-quantifier regex (S8786). */
+function hasDestructuredTenantIdFromRequest(line: string): boolean {
+  const eq = line.indexOf('=');
+  if (eq < 0) return false;
+  const left = line.slice(0, eq);
+  const right = line.slice(eq + 1).trimStart();
+  if (!left.includes('{') || !left.includes('tenantId')) return false;
+  return /^(dto|body|query)\b/.test(right);
+}
+
 function findTenantIdFromRequestFindings(relPath: string, lines: string[]): Finding[] {
   const findings: Finding[] = [];
 
@@ -482,7 +517,7 @@ function findTenantIdFromRequestFindings(relPath: string, lines: string[]): Find
       /@(Body|Query)\s*\(\s*['"`]tenantId['"`]\s*\)/.test(window) ||
       /@(Body|Query)\s*\([^)]*\)\s*(?:public|private|protected|readonly\s+)?tenantId\b/.test(window);
     const dtoBodyQueryDotTenantId = /\b(dto|body|query)\s*\.\s*tenantId\b/.test(trimmed);
-    const dtoBodyQueryDestructureTenantId = /\{[^}]*\btenantId\b[^}]*\}\s*=\s*(dto|body|query)\b/.test(trimmed);
+    const dtoBodyQueryDestructureTenantId = hasDestructuredTenantIdFromRequest(trimmed);
 
     if (decoratorReadsTenantId || dtoBodyQueryDotTenantId || dtoBodyQueryDestructureTenantId) {
       findings.push({
@@ -500,6 +535,56 @@ function findTenantIdFromRequestFindings(relPath: string, lines: string[]): Find
   return findings;
 }
 
+function hasBypassGetRepositoryCall(trimmed: string): boolean {
+  if (/getRepositoryToken\s*\(/.test(trimmed)) {
+    return false;
+  }
+  return (
+    /(?:\bdataSource\b|\bthis\.dataSource\b|\bmanager\b|\bthis\.manager\b)\s*\.\s*getRepository\s*\(/.test(trimmed) ||
+    /\bgetRepository\s*\(\s*[^)\s]/.test(trimmed)
+  );
+}
+
+function maybeInjectRepositoryFinding(
+  relPath: string,
+  lineNumber: number,
+  trimmed: string,
+  entityName: string,
+  tenantOwnedEntities: Set<string>,
+  extendsTenantAwareRepository: boolean,
+): Finding | null {
+  if (!tenantOwnedEntities.has(entityName)) {
+    return null;
+  }
+  if (isRawRepositoryAllowlisted(relPath, entityName) || extendsTenantAwareRepository) {
+    return null;
+  }
+
+  if (isControllerFile(relPath)) {
+    return {
+      file: relPath,
+      line: lineNumber,
+      rule: 'RAW_REPOSITORY_IN_TENANT_MODULE',
+      severity: 'violation',
+      message: `Controller injects raw Repository<${entityName}> for tenant-owned entity.`,
+      content: trimmed,
+    };
+  }
+
+  if (isServiceFile(relPath) || relPath.startsWith('src/modules/')) {
+    return {
+      file: relPath,
+      line: lineNumber,
+      rule: 'RAW_REPOSITORY_IN_TENANT_MODULE',
+      severity: 'violation',
+      message: `Service/module injects raw Repository<${entityName}>; prefer TenantAwareRepository derivative.`,
+      content: trimmed,
+    };
+  }
+
+  return null;
+}
+
 function findRawRepositoryFindings(
   relPath: string,
   fileContent: string,
@@ -513,8 +598,6 @@ function findRawRepositoryFindings(
   }
 
   const extendsTenantAwareRepository = /extends\s+TenantAwareRepository\s*</.test(fileContent);
-  const controllerFile = isControllerFile(relPath);
-  const serviceFile = isServiceFile(relPath);
 
   lines.forEach((line, index) => {
     if (isCommentLine(line)) {
@@ -522,45 +605,23 @@ function findRawRepositoryFindings(
     }
 
     const trimmed = line.trim();
-    const injectRepoMatch = trimmed.match(/@InjectRepository\(\s*([A-Za-z0-9_]+)\s*\)/);
-    if (injectRepoMatch) {
-      const entityName = injectRepoMatch[1];
-      if (!entityName) {
-        return;
-      }
-      const isTenantOwnedEntity = tenantOwnedEntities.has(entityName);
-      const allowlisted = isRawRepositoryAllowlisted(relPath, entityName);
-
-      if (isTenantOwnedEntity && !allowlisted && !extendsTenantAwareRepository) {
-        if (controllerFile) {
-          findings.push({
-            file: relPath,
-            line: index + 1,
-            rule: 'RAW_REPOSITORY_IN_TENANT_MODULE',
-            severity: 'violation',
-            message: `Controller injects raw Repository<${entityName}> for tenant-owned entity.`,
-            content: trimmed,
-          });
-        } else if (serviceFile || relPath.startsWith('src/modules/')) {
-          findings.push({
-            file: relPath,
-            line: index + 1,
-            rule: 'RAW_REPOSITORY_IN_TENANT_MODULE',
-            severity: 'violation',
-            message: `Service/module injects raw Repository<${entityName}>; prefer TenantAwareRepository derivative.`,
-            content: trimmed,
-          });
-        }
+    const injectRepoMatch = /@InjectRepository\(\s*(\w+)\s*\)/.exec(trimmed);
+    const entityName = injectRepoMatch?.[1];
+    if (entityName) {
+      const finding = maybeInjectRepositoryFinding(
+        relPath,
+        index + 1,
+        trimmed,
+        entityName,
+        tenantOwnedEntities,
+        extendsTenantAwareRepository,
+      );
+      if (finding) {
+        findings.push(finding);
       }
     }
 
-    const hasBypassGetRepositoryCall =
-      !/getRepositoryToken\s*\(/.test(trimmed) &&
-      (/(?:\bdataSource\b|\bthis\.dataSource\b|\bmanager\b|\bthis\.manager\b)\s*\.\s*getRepository\s*\(/.test(
-        trimmed,
-      ) ||
-        /\bgetRepository\s*\(\s*[^)\s]/.test(trimmed));
-    if (hasBypassGetRepositoryCall && !isRawRepositoryAllowlisted(relPath)) {
+    if (hasBypassGetRepositoryCall(trimmed) && !isRawRepositoryAllowlisted(relPath)) {
       findings.push({
         file: relPath,
         line: index + 1,
@@ -611,21 +672,21 @@ function buildReport(
   const groupedWarnings = groupByRule(warnings);
 
   const lines: string[] = [];
-  lines.push('Tenant Contract Report');
-  lines.push(`Generated: ${new Date().toISOString()}`);
-  lines.push(`Scanned files: ${scannedFileCount}`);
-  lines.push(`Tenant-owned entities detected: ${tenantOwnedEntityCount}`);
-  lines.push(`Violations (fail): ${violations.length}`);
-  lines.push(`Warnings (no fail): ${warnings.length}`);
-  lines.push('');
-
-  lines.push('Violations (fail):');
+  lines.push(
+    'Tenant Contract Report',
+    `Generated: ${new Date().toISOString()}`,
+    `Scanned files: ${scannedFileCount}`,
+    `Tenant-owned entities detected: ${tenantOwnedEntityCount}`,
+    `Violations (fail): ${violations.length}`,
+    `Warnings (no fail): ${warnings.length}`,
+    '',
+    'Violations (fail):',
+  );
   for (const rule of RULE_ORDER) {
     const entries = groupedViolations.get(rule) ?? [];
     lines.push(`${rule} (${entries.length})`);
     for (const entry of entries) {
-      lines.push(`- ${entry.file}:${entry.line} ${entry.message}`);
-      lines.push(`  ${entry.content}`);
+      lines.push(`- ${entry.file}:${entry.line} ${entry.message}`, `  ${entry.content}`);
     }
     lines.push('');
   }
@@ -635,8 +696,7 @@ function buildReport(
     const entries = groupedWarnings.get(rule) ?? [];
     lines.push(`${rule} (${entries.length})`);
     for (const entry of entries) {
-      lines.push(`- ${entry.file}:${entry.line} ${entry.message}`);
-      lines.push(`  ${entry.content}`);
+      lines.push(`- ${entry.file}:${entry.line} ${entry.message}`, `  ${entry.content}`);
     }
     lines.push('');
   }

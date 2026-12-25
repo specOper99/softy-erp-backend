@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class PaymentRecordedEvent implements IEvent {
+export class PaymentRecordedEvent {
   readonly type = 'PaymentRecorded' as const;
 
   constructor(

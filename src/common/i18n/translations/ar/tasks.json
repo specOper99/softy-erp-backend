@@ -16,5 +16,7 @@
   "complete_no_assignee": "لا يمكن إكمال المهمة: لا يوجد مستخدم معين",
   "not_assigned": "المهمة غير معينة",
   "modify_forbidden": "غير مسموح بتعديل هذه المهمة",
-  "invalid_due_date_filter": "قيمة تصفية تاريخ الاستحقاق غير صالحة. استخدم صيغة ISO 8601."
+  "invalid_due_date_filter": "قيمة تصفية تاريخ الاستحقاق غير صالحة. استخدم صيغة ISO 8601.",
+  "cannot_change_assignment_status": "لا يمكن تغيير المعيّنين: حالة المهمة هي {status}",
+  "staff_time_conflict": "هذا المستخدم لديه حجز آخر أو إجازة في ذلك الوقت"
 }

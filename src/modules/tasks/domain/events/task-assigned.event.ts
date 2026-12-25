@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class TaskAssignedEvent implements IEvent {
+export class TaskAssignedEvent {
   constructor(
     public readonly taskId: string,
     public readonly tenantId: string,

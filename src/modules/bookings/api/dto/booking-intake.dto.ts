@@ -24,7 +24,7 @@ import { PaymentMethod } from '../../../../common/enums/payment-method.enum';
  * Describes the client portion of the intake wizard.
  *
  * The caller must provide EITHER an existing `clientId` (to select an
- * existing client) OR a `name` (to create a new one). Both fields are
+ * existing client) OR a `name`, `email` and `phone` (to create a new one). The fields are
  * optional at the DTO level; the service enforces the mutual-exclusion
  * rule at runtime so that exactly one mode is active.
  */
@@ -43,13 +43,16 @@ export class BookingIntakeClientDto {
   @MinLength(1)
   name?: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
+  /** Required when `clientId` is absent, as when a client is created on its own. */
+  @ApiPropertyOptional({ description: 'Email of a new client. Required without clientId.' })
+  @ValidateIf((o: BookingIntakeClientDto) => !o.clientId)
   @IsEmail()
   email?: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
+  /** Required when `clientId` is absent, as when a client is created on its own. */
+  @ApiPropertyOptional({ description: 'Phone of a new client. Required without clientId.' })
+  @ValidateIf((o: BookingIntakeClientDto) => !o.clientId)
+  @IsNotEmpty()
   @IsString()
   phone?: string;
 
@@ -166,7 +169,6 @@ export class BookingIntakeDto {
 
   @ApiPropertyOptional({
     description: 'Admin-only: skip staff availability check and force the booking through',
-    default: false,
   })
   @IsBoolean()
   @IsOptional()

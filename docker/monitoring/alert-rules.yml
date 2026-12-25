@@ -82,6 +82,47 @@ groups:
           summary: "High error rate detected"
           description: "More than 5% of requests are returning 5xx errors"
 
+      # Tenant API pool / outbox (WP-7) — metrics from Nest MetricsService
+      - alert: DbPoolWaitingClients
+        expr: softy_db_pool_waiting > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "Postgres pool clients waiting"
+          description: "{{ $value }} clients waiting for a free DB connection for 5 minutes"
+
+      - alert: DbPoolSaturationHigh
+        expr: ((softy_db_pool_total - softy_db_pool_idle) / clamp_min(softy_db_pool_total, 1)) > 0.85
+        for: 5m
+        labels:
+          severity: critical
+          component: database
+        annotations:
+          summary: "Postgres pool saturation > 85%"
+          description: "Node pool saturation is {{ $value | humanizePercentage }} for 5 minutes"
+
+      - alert: OutboxPendingAgeHigh
+        expr: softy_outbox_pending_age_p95_seconds > 60
+        for: 5m
+        labels:
+          severity: warning
+          component: outbox
+        annotations:
+          summary: "Outbox pending age p95 above SLO"
+          description: "Pending outbox age p95 is {{ $value }}s (target < 60s)"
+
+      - alert: OutboxPendingBacklog
+        expr: softy_outbox_pending_events > 500
+        for: 10m
+        labels:
+          severity: warning
+          component: outbox
+        annotations:
+          summary: "Large outbox pending backlog"
+          description: "{{ $value }} PENDING outbox events for 10 minutes"
+
   - name: platform_business_alerts
     interval: 60s
     rules:

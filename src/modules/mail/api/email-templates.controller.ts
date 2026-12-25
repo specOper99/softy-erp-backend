@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles } from '../../../common/decorators/roles.decorator';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { JwtAuthGuard } from '../../auth/infrastructure/guards/jwt-auth.guard';
 import { Role } from '../../users/domain/enums/role.enum';
@@ -18,7 +18,7 @@ export class EmailTemplatesController {
   @Get()
   @Roles(Role.ADMIN, Role.OPS_MANAGER)
   @ApiOperation({ summary: 'List all email templates' })
-  async findAll(@Query() query: PaginationDto = new PaginationDto()) {
+  async findAll(@Query() query: CombinedPaginationDto = new CombinedPaginationDto()) {
     return this.emailTemplatesService.findAll(query);
   }
 

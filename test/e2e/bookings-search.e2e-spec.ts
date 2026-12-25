@@ -1,14 +1,10 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../../src/app.module';
-import { TransformInterceptor } from '../../src/common/interceptors';
 import { BookingStatus } from '../../src/modules/bookings/domain/enums/booking-status.enum';
-import { MailService } from '../../src/modules/mail/application/mail.service';
+import { createE2eApp } from '../utils/create-e2e-app';
 import { seedTestDatabase } from '../utils/seed-data';
+import { TEST_SECRETS } from '../secrets';
 
 describe('Bookings Search (E2E)', () => {
   let app: INestApplication;
@@ -16,37 +12,13 @@ describe('Bookings Search (E2E)', () => {
   let tenantHost: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed test database to get admin user
     const dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
     const adminEmail = seedData.admin.email;
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     tenantHost = `${seedData.tenantId}.example.com`;
 
     const loginResponse = await request(app.getHttpServer())

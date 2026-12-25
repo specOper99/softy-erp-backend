@@ -1,11 +1,14 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { toDataURL } from 'qrcode';
+import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { PasswordHashService } from '../../../common/services/password-hash.service';
 import { buildTotp, createTotpSecret, verifyTotpToken } from '../../../common/utils/totp.util';
 import { User } from '../../users/domain/entities/user.entity';
 import { UsersService } from '../../users/application/users.service';
-import { MfaResponseDto } from '../api/dto';
+import { MfaProofDto, MfaResponseDto } from '../api/dto';
+
+const PENDING_SECRET_TTL_MS = 15 * 60 * 1000;
 
 @Injectable()
 export class MfaService {
@@ -14,15 +17,22 @@ export class MfaService {
   constructor(
     private readonly usersService: UsersService,
     private readonly passwordHashService: PasswordHashService,
+    private readonly cacheUtils: CacheUtilsService,
   ) {}
 
-  async generateMfaSecret(user: User): Promise<MfaResponseDto> {
+  /**
+   * Starts enrolment. The new secret stays pending until enableMfa() confirms it, so an
+   * abandoned or hijacked setup never touches the second factor already in use.
+   */
+  async generateMfaSecret(user: User, proof?: MfaProofDto): Promise<MfaResponseDto> {
+    if (user.isMfaEnabled) await this.assertProof(user, proof);
+
     const secret = createTotpSecret();
     const totp = buildTotp(secret, { issuer: 'softY ERP', label: user.email });
     const otpauthUrl = totp.toString();
     const qrCodeUrl = await toDataURL(otpauthUrl);
 
-    await this.usersService.updateMfaSecret(user.id, secret.base32, false);
+    await this.cacheUtils.set(this.getPendingKey(user.id), secret.base32, PENDING_SECRET_TTL_MS);
 
     return {
       secret: secret.base32,
@@ -31,13 +41,13 @@ export class MfaService {
   }
 
   async enableMfa(user: User, code: string): Promise<string[]> {
-    const userWithSecret = await this.usersService.findByEmailWithMfaSecret(user.email, user.tenantId);
-
-    if (!userWithSecret || !userWithSecret.mfaSecret) {
+    const secret =
+      (await this.cacheUtils.get<string>(this.getPendingKey(user.id))) ?? (await this.getLegacyPending(user));
+    if (!secret) {
       throw new BadRequestException('auth.mfa_setup_not_started');
     }
 
-    const isValid = verifyTotpToken(userWithSecret.mfaSecret, code, (message) =>
+    const isValid = verifyTotpToken(secret, code, (message) =>
       this.logger.warn(`TOTP validation error during MFA enable for user ${user.id}: ${message}`),
     );
 
@@ -45,16 +55,52 @@ export class MfaService {
       throw new BadRequestException('auth.invalid_mfa_code');
     }
 
-    await this.usersService.updateMfaSecret(user.id, userWithSecret.mfaSecret, true);
+    await this.usersService.updateMfaSecret(user.id, secret, true);
+    await this.cacheUtils.del(this.getPendingKey(user.id));
 
-    const recoveryCodes = await this.generateRecoveryCodes(user);
-
-    return recoveryCodes;
+    return this.generateRecoveryCodes(user);
   }
 
-  async disableMfa(user: User): Promise<void> {
+  async disableMfa(user: User, proof?: MfaProofDto): Promise<void> {
+    if (user.isMfaEnabled) await this.assertProof(user, proof);
+
     await this.usersService.updateMfaSecret(user.id, null, false);
     await this.usersService.updateMfaRecoveryCodes(user.id, []);
+    await this.cacheUtils.del(this.getPendingKey(user.id));
+  }
+
+  /**
+   * A signed-in session alone must not be able to remove the second factor. Failures are 400,
+   * not 401: the session itself is fine, and a 401 would make clients sign the user out.
+   */
+  private async assertProof(user: User, proof?: MfaProofDto): Promise<void> {
+    if (!proof?.password && !proof?.code) {
+      throw new BadRequestException('auth.mfa_proof_required');
+    }
+
+    const stored = await this.usersService.findByIdWithMfaSecret(user.id);
+    if (proof.password) {
+      if (stored && (await this.usersService.validatePassword(stored, proof.password))) return;
+      throw new BadRequestException('auth.incorrect_password');
+    }
+    if (stored?.mfaSecret && this.verifyTotp(stored.mfaSecret, proof.code!)) return;
+    throw new BadRequestException('auth.invalid_mfa_code');
+  }
+
+  private getPendingKey(userId: string): string {
+    return `mfa:pending:${userId}`;
+  }
+
+  /** Enrolments started before pending secrets were cached had stored theirs on the user, disabled. */
+  private async getLegacyPending(user: User): Promise<string | undefined> {
+    if (user.isMfaEnabled) return undefined;
+    return (await this.usersService.findByIdWithMfaSecret(user.id))?.mfaSecret ?? undefined;
+  }
+
+  /** Replaces the codes. Each one signs in without the authenticator, so a session alone must not get new ones. */
+  async regenerateRecoveryCodes(user: User, proof?: MfaProofDto): Promise<string[]> {
+    if (user.isMfaEnabled) await this.assertProof(user, proof);
+    return this.generateRecoveryCodes(user);
   }
 
   async generateRecoveryCodes(user: User): Promise<string[]> {
@@ -88,14 +134,14 @@ export class MfaService {
     for (const hashedCode of userWithCodes.mfaRecoveryCodes) {
       const isValid = await this.passwordHashService.verify(hashedCode, code);
       if (isValid) {
-        const updatedCodes = userWithCodes.mfaRecoveryCodes.filter((c) => c !== hashedCode);
-        await this.usersService.updateMfaRecoveryCodes(user.id, updatedCodes);
+        if (!(await this.usersService.consumeRecoveryCode(user, hashedCode))) {
+          return false; // Another login used this code first.
+        }
 
         this.logger.log({
           message: 'MFA recovery code used',
           userId: user.id,
           tenantId: user.tenantId,
-          remaining: updatedCodes.length,
         });
 
         return true;

@@ -1,22 +1,10 @@
-process.env.RATE_LIMIT_ENABLED = 'false';
-
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import type { Response } from 'supertest';
 import request from 'supertest';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors/transform.interceptor';
-import { MailService } from '../src/modules/mail/application/mail.service';
-import { TenantStatus } from '../src/modules/tenants/enums/tenant-status.enum';
-
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
+import { DataSource } from 'typeorm';
+import { TenantStatus } from '../src/modules/tenants/domain/enums/tenant-status.enum';
+import { createE2eApp } from './utils/create-e2e-app';
+import { seedTestDatabase } from './utils/seed-data';
 
 describe('Platform Tenants Lifecycle E2E', () => {
   let app: INestApplication;
@@ -27,35 +15,8 @@ describe('Platform Tenants Lifecycle E2E', () => {
   const reason = 'E2E lifecycle test reason string';
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendMagicLink: jest.fn().mockResolvedValue(undefined),
-        sendPasswordReset: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-    app.useGlobalInterceptors(new TransformInterceptor());
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
-    await app.init();
+    app = await createE2eApp();
+    await seedTestDatabase(app.get(DataSource));
 
     const login = await request(app.getHttpServer())
       .post('/api/v1/platform/auth/login')

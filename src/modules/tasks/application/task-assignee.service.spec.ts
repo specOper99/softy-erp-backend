@@ -7,7 +7,7 @@ import { createMockTask, createMockUser } from '../../../../test/helpers/mock-fa
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { AuditService } from '../../audit/application/audit.service';
-import { FinanceService } from '../../finance/application/finance.service';
+import { FINANCE_POSTING_PORT } from '../../finance/application/ports/finance-posting.port';
 import type { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import { TaskAssignee } from '../domain/entities/task-assignee.entity';
@@ -92,7 +92,19 @@ describe('TaskAssigneeService', () => {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn().mockReturnValue(mockUpdateQb),
+      query: jest.fn(),
     },
+  };
+
+  /** What each user has pending; nothing of it belongs to other tasks. */
+  const mockPending = (pending: Record<string, number>): void => {
+    mockQueryRunner.manager.query.mockImplementation((sql: string) =>
+      Promise.resolve(
+        sql.includes('employee_wallets')
+          ? Object.entries(pending).map(([userId, amount]) => ({ userId, pending: String(amount) }))
+          : [],
+      ),
+    );
   };
 
   const mockDataSource = {
@@ -105,7 +117,7 @@ describe('TaskAssigneeService', () => {
         TaskAssigneeService,
         { provide: TaskRepository, useValue: mockTaskRepository },
         { provide: TaskAssigneeRepository, useValue: mockTaskAssigneeRepository },
-        { provide: FinanceService, useValue: mockFinanceService },
+        { provide: FINANCE_POSTING_PORT, useValue: mockFinanceService },
         { provide: AuditService, useValue: mockAuditService },
         { provide: EventBus, useValue: mockEventBus },
         { provide: DataSource, useValue: mockDataSource },
@@ -126,7 +138,10 @@ describe('TaskAssigneeService', () => {
 
     jest.spyOn(TenantContextService, 'getTenantIdOrThrow').mockReturnValue('tenant-123');
 
+    mockPending({ 'old-user-id': 100, 'user-1': 80 });
+
     // Default: task found
+    mockQueryRunner.manager.findOne.mockReset();
     mockQueryRunner.manager.findOne.mockImplementation((_EntityClass, options) => {
       if (options?.where?.id === 'task-uuid-123') {
         return Promise.resolve({ ...mockTask });
@@ -143,14 +158,17 @@ describe('TaskAssigneeService', () => {
     it('should assign task and transfer commission', async () => {
       const newUser = createMockUser({ id: 'new-user-id', email: 'new@example.com' }) as unknown as User;
 
-      // findOne(Task, lock) → task; findOne(Task, relations) → task with booking; findOne(User) → newUser
       mockQueryRunner.manager.findOne
-        .mockResolvedValueOnce({ ...mockTask })
-        .mockResolvedValueOnce({ ...mockTask, assignedUser: newUser })
+        .mockResolvedValueOnce({ ...mockTask }) // which booking
+        .mockResolvedValueOnce(null) // booking lock
+        .mockResolvedValueOnce({ ...mockTask }) // lock
+        .mockResolvedValueOnce({ ...mockTask }) // relations
         .mockResolvedValueOnce(newUser);
 
-      await service.assignTask('task-uuid-123', { userId: 'new-user-id' });
+      const saved = await service.assignTask('task-uuid-123', { userId: 'new-user-id' });
 
+      // TypeORM saves the relation in preference to the column, so both must name the new user.
+      expect(saved).toMatchObject({ assignedUserId: 'new-user-id', assignedUser: { id: 'new-user-id' } });
       expect(mockFinanceService.transferPendingCommission).toHaveBeenCalledWith(
         mockQueryRunner.manager,
         'old-user-id',
@@ -187,15 +205,35 @@ describe('TaskAssigneeService', () => {
     });
 
     it('should throw BadRequestException when user is not in tenant', async () => {
-      // Lock findOne returns task
-      mockQueryRunner.manager.findOne
-        .mockResolvedValueOnce({ ...mockTask })
-        .mockResolvedValueOnce({ ...mockTask })
-        .mockResolvedValueOnce(null); // user not found
+      // Tasks are found, the user is not
 
       await expect(service.assignTask('task-uuid-123', { userId: 'foreign-user' })).rejects.toThrow(
         BadRequestException,
       );
+    });
+
+    it('does nothing when the user is already assigned', async () => {
+      await service.assignTask('task-uuid-123', { userId: 'old-user-id' });
+
+      expect(mockFinanceService.transferPendingCommission).not.toHaveBeenCalled();
+      expect(mockQueryRunner.manager.save).not.toHaveBeenCalled();
+      expect(mockEventBus.publish).not.toHaveBeenCalled();
+    });
+
+    it.each([TaskStatus.COMPLETED, TaskStatus.CANCELLED])('rejects every change on a %s task', async (status) => {
+      mockQueryRunner.manager.findOne.mockResolvedValue({ ...mockTask, status });
+
+      for (const change of [
+        service.assignTask('task-uuid-123', { userId: 'new-user-id' }),
+        service.addTaskAssignee('task-uuid-123', { userId: 'new-user-id' }),
+        service.updateTaskAssignee('task-uuid-123', 'user-1', { role: TaskAssigneeRole.LEAD }),
+        service.removeTaskAssignee('task-uuid-123', 'user-1'),
+      ]) {
+        await expect(change).rejects.toMatchObject({
+          response: { code: 'tasks.cannot_change_assignment_status', args: { status } },
+        });
+      }
+      expect(mockFinanceService.transferPendingCommission).not.toHaveBeenCalled();
     });
   });
 
@@ -204,6 +242,8 @@ describe('TaskAssigneeService', () => {
     it('should add ASSISTANT assignee and transfer commission', async () => {
       const task = { ...mockTask };
       mockQueryRunner.manager.findOne
+        .mockResolvedValueOnce(task) // which booking
+        .mockResolvedValueOnce(null) // booking lock
         .mockResolvedValueOnce(task) // lock
         .mockResolvedValueOnce(task) // relations
         .mockResolvedValueOnce({ id: 'user-1', tenantId: 'tenant-123', email: 'user1@example.com' }) // validateUser
@@ -242,6 +282,8 @@ describe('TaskAssigneeService', () => {
     it('should add LEAD assignee and demote existing LEAD', async () => {
       const task = { ...mockTask };
       mockQueryRunner.manager.findOne
+        .mockResolvedValueOnce(task) // which booking
+        .mockResolvedValueOnce(null) // booking lock
         .mockResolvedValueOnce(task) // lock
         .mockResolvedValueOnce(task) // relations
         .mockResolvedValueOnce({ id: 'user-2', tenantId: 'tenant-123', email: 'user2@example.com' }) // validateUser
@@ -258,6 +300,8 @@ describe('TaskAssigneeService', () => {
       const task = { ...mockTask, commissionSnapshot: 0 };
       mockQueryRunner.manager.findOne
         .mockResolvedValueOnce(task)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(task)
         .mockResolvedValueOnce(task)
         .mockResolvedValueOnce({ id: 'user-1', tenantId: 'tenant-123' });
 
@@ -267,8 +311,10 @@ describe('TaskAssigneeService', () => {
     });
 
     it('should throw ConflictException on duplicate assignee (PG 23505)', async () => {
-      const task = { ...mockTask };
+      const task = { ...mockTask, assignedUserId: null };
       mockQueryRunner.manager.findOne
+        .mockResolvedValueOnce(task)
+        .mockResolvedValueOnce(null)
         .mockResolvedValueOnce(task)
         .mockResolvedValueOnce(task)
         .mockResolvedValueOnce({ id: 'user-1', tenantId: 'tenant-123' });
@@ -317,14 +363,18 @@ describe('TaskAssigneeService', () => {
       await expect(service.removeTaskAssignee('task-uuid-123', 'ghost-user')).rejects.toThrow(NotFoundException);
     });
 
-    it('should throw BadRequestException when assignee commissionSnapshot is zero', async () => {
+    it('removes an assignee whose commission is zero without touching wallets', async () => {
       const task = { ...mockTask };
       mockQueryRunner.manager.findOne
         .mockResolvedValueOnce(task)
         .mockResolvedValueOnce(task)
-        .mockResolvedValueOnce({ ...mockAssignee, commissionSnapshot: 0 });
+        .mockResolvedValueOnce({ ...mockAssignee, commissionSnapshot: 0 })
+        .mockResolvedValueOnce(null);
 
-      await expect(service.removeTaskAssignee('task-uuid-123', 'user-1')).rejects.toThrow(BadRequestException);
+      await service.removeTaskAssignee('task-uuid-123', 'user-1');
+
+      expect(mockQueryRunner.manager.delete).toHaveBeenCalled();
+      expect(mockFinanceService.transferPendingCommission).not.toHaveBeenCalled();
     });
   });
 

@@ -18,6 +18,7 @@ import { PackagePriceChangedWebhookHandler } from './application/package-price-c
 import { TaskCompletedWebhookHandler } from './application/task-completed.handler';
 import { WebhookService } from './application/webhooks.service';
 import { WEBHOOK_QUEUE } from './application/webhooks.types';
+import { WebhooksController } from './api/webhooks.controller';
 import { OutboxWebhookConsumer } from './consumers/outbox-webhook.consumer';
 import { Webhook, WebhookDelivery } from './domain/entities';
 import { WebhookDeliveryRepository } from './infrastructure/webhook-delivery.repository';
@@ -41,6 +42,7 @@ const backgroundJobsEnabled = areBackgroundJobsEnabled();
         ]
       : []),
   ],
+  controllers: [WebhooksController],
   providers: [
     WebhookService,
     WebhookRepository,

@@ -1,35 +1,31 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
 import { BookingStatus } from '../src/modules/bookings/domain/enums/booking-status.enum';
 import { DashboardGateway } from '../src/modules/dashboard/api/dashboard.gateway';
 import type { Transaction } from '../src/modules/finance/domain/entities/transaction.entity';
+import { Payout } from '../src/modules/finance/domain/entities/payout.entity';
+import { PayoutStatus } from '../src/modules/finance/domain/enums/payout-status.enum';
 import { TransactionType } from '../src/modules/finance/domain/enums/transaction-type.enum';
+import { PayoutRelayService } from '../src/modules/finance/application/payout-relay.service';
 import { WalletService } from '../src/modules/finance/application/wallet.service';
-import { MailService } from '../src/modules/mail/application/mail.service';
 import { Task } from '../src/modules/tasks/domain/entities/task.entity';
 import { TaskStatus } from '../src/modules/tasks/domain/enums/task-status.enum';
+import { Profile } from '../src/modules/hr/domain/entities/profile.entity';
+import { PAYMENT_GATEWAY } from '../src/modules/hr/application/payment-gateway.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
 import { seedTestDatabase } from './utils/seed-data';
-
-// Mock ThrottlerGuard to always allow requests in tests
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 const mockDashboardGateway = {
   broadcastMetricsUpdate: jest.fn(),
 };
 
 describe('Workflow Integration Tests (E2E)', () => {
+  /** From the seeded processing type and staff profile. */
+  const COMMISSION = 100;
+  const STAFF_SALARY = 2000;
+
   let app: INestApplication;
   let _dataSource: DataSource;
   let adminToken: string;
@@ -37,6 +33,8 @@ describe('Workflow Integration Tests (E2E)', () => {
   let staffUserId: string;
   let tenantHost: string;
   let walletService: WalletService;
+  let seededPackageId: string;
+  let seededProcessingTypeId: string;
 
   beforeAll(async () => {
     // Get passwords from environment variables (after dotenv has loaded)
@@ -48,41 +46,17 @@ describe('Workflow Integration Tests (E2E)', () => {
       throw new Error('Missing required environment variables: SEED_ADMIN_PASSWORD and/or SEED_STAFF_PASSWORD');
     }
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        sendBookingRescheduleNotification: jest.fn().mockResolvedValue(undefined),
-        sendPaymentReceipt: jest.fn().mockResolvedValue(undefined),
-        sendCancellationEmail: jest.fn().mockResolvedValue(undefined),
-      })
-      .overrideProvider(DashboardGateway)
-      .useValue(mockDashboardGateway)
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
+    app = await createE2eApp((builder) =>
+      builder
+        .overrideProvider(DashboardGateway)
+        .useValue(mockDashboardGateway)
+        // The mock bank refuses 5% of transfers at random.
+        .overrideProvider(PAYMENT_GATEWAY)
+        .useValue({ triggerPayout: jest.fn().mockResolvedValue({ success: true, transactionReference: 'BANK-1' }) }),
     );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
 
-    _dataSource = moduleFixture.get(DataSource);
-    walletService = moduleFixture.get(WalletService);
+    _dataSource = app.get(DataSource);
+    walletService = app.get(WalletService);
 
     // Seed Test DB and Get Tenant ID and Client
     const seedData = await seedTestDatabase(_dataSource);
@@ -90,6 +64,11 @@ describe('Workflow Integration Tests (E2E)', () => {
     tenantHost = `${seedData.tenantId}.example.com`;
     globalThis.testTenantId = tenantId;
     (globalThis as unknown as { testClientId: string }).testClientId = client.id;
+    seededPackageId = seedData.pkg.id;
+    seededProcessingTypeId = seedData.processingType.id;
+
+    // Payouts need a bank account.
+    await _dataSource.getRepository(Profile).update({ userId: seedData.staff.id }, { bankAccount: 'IQ-1' });
 
     // Login as admin (seeded user)
     const adminLoginRes = await request(app.getHttpServer())
@@ -105,7 +84,7 @@ describe('Workflow Integration Tests (E2E)', () => {
     });
     staffToken = staffLoginRes.body.data.accessToken;
 
-    staffUserId = staffLoginRes.body.data.user.id;
+    staffUserId = seedData.staff.id;
   });
 
   afterAll(async () => {
@@ -115,20 +94,6 @@ describe('Workflow Integration Tests (E2E)', () => {
   // ============ BOOKING CONFIRMATION WORKFLOW ============
   describe('Booking Confirmation Workflow', () => {
     let bookingId: string;
-    let packageId: string;
-
-    beforeAll(async () => {
-      // Get a package ID from catalog
-      const packagesRes = await request(app.getHttpServer())
-        .get('/api/v1/packages')
-        .set('Host', tenantHost)
-        .set('Authorization', `Bearer ${adminToken}`);
-      const packages = unwrapListData<{ id: string }>(packagesRes.body);
-      packageId = packages[0]?.id ?? '';
-      if (!packageId) {
-        console.log('WARNING: No packages found in database');
-      }
-    });
 
     it('should create a new booking in DRAFT status', async () => {
       const eventDate = new Date();
@@ -138,19 +103,15 @@ describe('Workflow Integration Tests (E2E)', () => {
         .post('/api/v1/bookings')
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`)
-
         .send({
           clientId: (globalThis as unknown as { testClientId: string }).testClientId,
           eventDate: eventDate.toISOString(),
-          packageId: packageId,
+          packageId: seededPackageId,
+          processingTypeIds: [seededProcessingTypeId],
+          depositPercentage: 50,
           notes: 'E2E workflow test booking',
           startTime: '10:00',
         });
-
-      // Debug if failed
-      if (res.status !== 201) {
-        console.log('Create booking response:', res.status, res.body);
-      }
 
       expect(res.status).toBe(201);
       expect(res.body.data.status).toBe(BookingStatus.DRAFT);
@@ -158,55 +119,37 @@ describe('Workflow Integration Tests (E2E)', () => {
     });
 
     it('should confirm booking and create tasks', async () => {
-      if (!bookingId) {
-        console.log('Skipping - no booking created');
-        return;
-      }
-
       const res = await request(app.getHttpServer())
         .patch(`/api/v1/bookings/${bookingId}/confirm`)
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`);
-      if (res.status !== 200) {
-        console.log('Confirm booking response:', res.status, res.body);
-      }
 
       expect(res.status).toBe(200);
-      expect(res.body.data.booking?.status || res.body.data.status).toBe(BookingStatus.CONFIRMED);
+      expect(res.body.data.booking.status).toBe(BookingStatus.CONFIRMED);
+      expect(res.body.data.tasksCreated).toBe(1);
     });
 
     it('should have created tasks for the booking', async () => {
-      if (!bookingId) {
-        console.log('Skipping - no booking to check');
-        return;
-      }
-
       const res = await request(app.getHttpServer())
         .get('/api/v1/tasks')
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`);
       const tasks = unwrapListData<Task>(res.body);
       const bookingTasks = tasks.filter((t) => t.bookingId === bookingId);
-      expect(bookingTasks.length).toBeGreaterThan(0);
+      expect(bookingTasks).toHaveLength(1);
       expect(bookingTasks[0]!.status).toBe(TaskStatus.PENDING);
     });
 
     it('should have created income transaction for the booking', async () => {
-      if (!bookingId) {
-        console.log('Skipping - no booking to check');
-        return;
-      }
-
       const res = await request(app.getHttpServer())
         .get('/api/v1/transactions')
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`);
       expect(res.status).toBe(200);
       const transactions = unwrapListData<Transaction>(res.body);
-      const bookingTransaction = transactions.find(
-        (t) => t.bookingId === bookingId && t.type === TransactionType.INCOME,
-      );
-      expect(bookingTransaction).toBeDefined();
+      const income = transactions.filter((t) => t.bookingId === bookingId && t.type === TransactionType.INCOME);
+      // One row for the 50% deposit of the 2000 package.
+      expect(income.map(({ amount }) => Number(amount))).toEqual([1000]);
     });
   });
 
@@ -222,28 +165,18 @@ describe('Workflow Integration Tests (E2E)', () => {
         .set('Authorization', `Bearer ${adminToken}`);
       const tasks = unwrapListData<Task>(tasksRes.body);
       const pendingTask = tasks.find((t) => t.status === TaskStatus.PENDING);
+      if (!pendingTask) throw new Error('The confirmed booking left no pending task');
+      taskId = pendingTask.id;
 
-      if (pendingTask) {
-        taskId = pendingTask.id;
-
-        // Assign task to staff if not assigned
-        if (!pendingTask.assignedUserId) {
-          await request(app.getHttpServer())
-            .patch(`/api/v1/tasks/${taskId}/assign`)
-            .set('Host', tenantHost)
-            .set('Authorization', `Bearer ${adminToken}`)
-            .send({ userId: staffUserId })
-            .expect(200);
-        }
-      }
+      await request(app.getHttpServer())
+        .patch(`/api/v1/tasks/${taskId}/assign`)
+        .set('Host', tenantHost)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ userId: staffUserId })
+        .expect(200);
     });
 
     it('should start task and change status to IN_PROGRESS', async () => {
-      if (!taskId) {
-        console.log('Skipping - no pending task available');
-        return;
-      }
-
       const res = await request(app.getHttpServer())
         .patch(`/api/v1/tasks/${taskId}/start`)
         .set('Host', tenantHost)
@@ -253,11 +186,6 @@ describe('Workflow Integration Tests (E2E)', () => {
     });
 
     it('should complete task and add to payable wallet', async () => {
-      if (!taskId) {
-        console.log('Skipping - no task to complete');
-        return;
-      }
-
       mockDashboardGateway.broadcastMetricsUpdate.mockClear();
 
       const res = await request(app.getHttpServer())
@@ -267,7 +195,7 @@ describe('Workflow Integration Tests (E2E)', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.data.walletUpdated).toBe(true);
-      expect(res.body.data.commissionAccrued).toBeGreaterThan(0);
+      expect(res.body.data.commissionAccrued).toBe(COMMISSION);
 
       expect(mockDashboardGateway.broadcastMetricsUpdate).toHaveBeenCalledWith(
         globalThis.testTenantId,
@@ -286,88 +214,41 @@ describe('Workflow Integration Tests (E2E)', () => {
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`);
       expect(res.status).toBe(200);
-      expect(Number.parseFloat(res.body.data.payableBalance)).toBeGreaterThan(0);
+      expect(Number(res.body.data.payableBalance)).toBe(COMMISSION);
+      expect(Number(res.body.data.pendingBalance)).toBe(0);
     });
 
     it('should rollback task completion when wallet payable movement fails', async () => {
-      const tasksRes = await request(app.getHttpServer())
-        .get('/api/v1/tasks')
+      const eventDate = new Date();
+      eventDate.setDate(eventDate.getDate() + 14);
+      const bookingRes = await request(app.getHttpServer())
+        .post('/api/v1/bookings')
+        .set('Host', tenantHost)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          clientId: (globalThis as unknown as { testClientId: string }).testClientId,
+          eventDate: eventDate.toISOString(),
+          packageId: seededPackageId,
+          processingTypeIds: [seededProcessingTypeId],
+          notes: 'Rollback invariant booking',
+          startTime: '14:00',
+        })
+        .expect(201);
+      const bookingId = bookingRes.body.data.id as string;
+      await request(app.getHttpServer())
+        .patch(`/api/v1/bookings/${bookingId}/confirm`)
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`)
         .expect(200);
-
-      const tasks = unwrapListData<Task>(tasksRes.body);
-      let rollbackTask = tasks.find(
-        (task) =>
-          task.status === TaskStatus.PENDING &&
-          Number(task.commissionSnapshot) > 0 &&
-          (!task.assignedUserId || task.assignedUserId === staffUserId),
-      );
-
-      if (!rollbackTask) {
-        const packagesRes = await request(app.getHttpServer())
-          .get('/api/v1/packages')
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${adminToken}`)
-          .expect(200);
-
-        const packageId = unwrapListData<{ id: string }>(packagesRes.body)[0]?.id;
-        if (!packageId) {
-          console.log('Skipping - no package available to create rollback task');
-          return;
-        }
-
-        const eventDate = new Date();
-        eventDate.setDate(eventDate.getDate() + 14);
-
-        const bookingRes = await request(app.getHttpServer())
-          .post('/api/v1/bookings')
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${adminToken}`)
-          .send({
-            clientId: (globalThis as unknown as { testClientId: string }).testClientId,
-            eventDate: eventDate.toISOString(),
-            packageId,
-            notes: 'Rollback invariant booking',
-            startTime: '14:00',
-          })
-          .expect(201);
-
-        await request(app.getHttpServer())
-          .patch(`/api/v1/bookings/${bookingRes.body.data.id}/confirm`)
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${adminToken}`)
-          .expect(200);
-
-        const refreshedTasksRes = await request(app.getHttpServer())
-          .get('/api/v1/tasks')
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${adminToken}`)
-          .expect(200);
-
-        const refreshedTasks = unwrapListData<Task>(refreshedTasksRes.body);
-        rollbackTask = refreshedTasks.find(
-          (task) =>
-            task.bookingId === bookingRes.body.data.id &&
-            task.status === TaskStatus.PENDING &&
-            Number(task.commissionSnapshot) > 0 &&
-            (!task.assignedUserId || task.assignedUserId === staffUserId),
-        );
-      }
-
-      if (!rollbackTask) {
-        console.log('Skipping - no pending task with commission for rollback test');
-        return;
-      }
-
-      if (!rollbackTask.assignedUserId) {
-        await request(app.getHttpServer())
-          .patch(`/api/v1/tasks/${rollbackTask.id}/assign`)
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${adminToken}`)
-          .send({ userId: staffUserId })
-          .expect(200);
-      }
+      const rollbackTask = await _dataSource
+        .getRepository(Task)
+        .findOneByOrFail({ bookingId, tenantId: globalThis.testTenantId });
+      await request(app.getHttpServer())
+        .patch(`/api/v1/tasks/${rollbackTask.id}/assign`)
+        .set('Host', tenantHost)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ userId: staffUserId })
+        .expect(200);
 
       await request(app.getHttpServer())
         .patch(`/api/v1/tasks/${rollbackTask.id}/start`)
@@ -383,6 +264,7 @@ describe('Workflow Integration Tests (E2E)', () => {
 
       const pendingBefore = Number.parseFloat(walletBeforeRes.body.data.pendingBalance);
       const payableBefore = Number.parseFloat(walletBeforeRes.body.data.payableBalance);
+      expect(pendingBefore).toBe(COMMISSION);
 
       const moveToPayableSpy = jest
         .spyOn(walletService, 'moveToPayable')
@@ -416,15 +298,23 @@ describe('Workflow Integration Tests (E2E)', () => {
 
   // ============ PAYROLL RUN WORKFLOW ============
   describe('Payroll Run Workflow', () => {
-    it('should run payroll and create transactions', async () => {
+    const payrollRows = async () => {
+      const res = await request(app.getHttpServer())
+        .get('/api/v1/transactions?type=PAYROLL')
+        .set('Host', tenantHost)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(200);
+      return unwrapListData<Transaction>(res.body);
+    };
+
+    it('should run payroll and queue the payouts without posting an expense yet', async () => {
       const res = await request(app.getHttpServer())
         .post('/api/v1/hr/payroll/run')
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`);
       expect(res.status).toBe(201);
-      expect(res.body.data.totalEmployees).toBeGreaterThan(0);
-      expect(res.body.data.totalPayout).toBeGreaterThan(0);
-      expect(res.body.data.transactionIds).toBeDefined();
+      expect(res.body.data).toMatchObject({ totalPayout: STAFF_SALARY + COMMISSION, transactionIds: [] });
+      expect(await payrollRows()).toEqual([]);
     });
 
     it('should have reset payable balances after payroll', async () => {
@@ -436,14 +326,16 @@ describe('Workflow Integration Tests (E2E)', () => {
       expect(Number.parseFloat(res.body.data.payableBalance)).toBe(0);
     });
 
-    it('should have created payroll transactions', async () => {
-      const res = await request(app.getHttpServer())
-        .get('/api/v1/transactions?type=PAYROLL')
-        .set('Host', tenantHost)
-        .set('Authorization', `Bearer ${adminToken}`);
-      expect(res.status).toBe(200);
-      const transactions = unwrapListData<Transaction>(res.body);
-      expect(transactions.length).toBeGreaterThan(0);
+    it('should have created payroll transactions once the payout completes', async () => {
+      const payouts = _dataSource.getRepository(Payout);
+      const queued = await payouts.findOneByOrFail({ tenantId: globalThis.testTenantId });
+
+      await app.get(PayoutRelayService).processBatch();
+      await app.get(PayoutRelayService).processBatch();
+
+      expect((await payouts.findOneByOrFail({ id: queued.id })).status).toBe(PayoutStatus.COMPLETED);
+      const rows = await payrollRows();
+      expect(rows.map(({ amount }) => Number(amount))).toEqual([STAFF_SALARY + COMMISSION]);
     });
   });
 
@@ -454,7 +346,6 @@ describe('Workflow Integration Tests (E2E)', () => {
         .post('/api/v1/hr/payroll/run')
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${staffToken}`)
-
         .expect(403);
     });
 

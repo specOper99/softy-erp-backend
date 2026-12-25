@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsEmail, IsNotEmpty, IsOptional, IsString, Matches, MinLength } from 'class-validator';
+import { IsIanaTimeZone } from '../../../../common/decorators/is-iana-time-zone.decorator';
 import { PII } from '../../../../common/decorators';
 
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$/;
@@ -44,6 +45,11 @@ export class RegisterDto {
   @ApiProperty({ example: 'Acme Studio' })
   @IsString()
   companyName: string;
+
+  @ApiPropertyOptional({ example: 'Asia/Baghdad', description: 'IANA timezone of the studio (default: UTC)' })
+  @IsOptional()
+  @IsIanaTimeZone()
+  timezone?: string;
 }
 
 export class RefreshTokenDto {

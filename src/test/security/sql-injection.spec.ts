@@ -48,7 +48,7 @@ describe('SQL Injection Prevention', () => {
     }
 
     if (violations.length > 0) {
-      fail(
+      throw new Error(
         `Found ${violations.length} addSelect clause(s) with unsafe string interpolation.\n` +
           `These should use parameterized queries with :paramName and .setParameter():\n\n` +
           violations.join('\n'),
@@ -77,7 +77,7 @@ describe('SQL Injection Prevention', () => {
     }
 
     if (violations.length > 0) {
-      fail(
+      throw new Error(
         `Found ${violations.length} WHERE clause(s) with potentially unsafe string interpolation.\n` +
           `These should use parameterized queries with :paramName syntax:\n\n` +
           violations.join('\n'),

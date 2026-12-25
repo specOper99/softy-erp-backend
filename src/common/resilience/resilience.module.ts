@@ -5,24 +5,24 @@ export interface CircuitBreakerOptions extends CircuitBreaker.Options {
   name: string;
 }
 
+function createCircuitBreaker(opt: CircuitBreakerOptions): CircuitBreaker {
+  return new CircuitBreaker(
+    async (fn: (...args: unknown[]) => Promise<unknown>, ...args: unknown[]) => await fn(...args),
+    {
+      ...opt,
+      errorThresholdPercentage: opt.errorThresholdPercentage || 50,
+      resetTimeout: opt.resetTimeout || 30000,
+    },
+  );
+}
+
 @Global()
-@Module({})
+@Module({ providers: [], exports: [] })
 export class ResilienceModule {
   static forRoot(options: CircuitBreakerOptions[]): DynamicModule {
     const providers = options.map((opt) => ({
       provide: `CIRCUIT_BREAKER_${opt.name.toUpperCase()}`,
-      useFactory: () => {
-        // This is a dummy function that we'll wrap with the breaker
-        const breaker = new CircuitBreaker(
-          async (fn: (...args: unknown[]) => Promise<unknown>, ...args: unknown[]) => await fn(...args),
-          {
-            ...opt,
-            errorThresholdPercentage: opt.errorThresholdPercentage || 50,
-            resetTimeout: opt.resetTimeout || 30000,
-          },
-        );
-        return breaker;
-      },
+      useFactory: () => createCircuitBreaker(opt),
     }));
 
     return {

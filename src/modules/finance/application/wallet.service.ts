@@ -1,71 +1,42 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
-import { EntityManager } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
+import { DomainEventsCollector } from '../../../common/utils/domain-events.collector';
 import { isUniqueViolation } from '../../../common/utils/db-error.util';
 import { MathUtils } from '../../../common/utils/math.utils';
 import { EmployeeWallet } from '../domain/entities/employee-wallet.entity';
 import { WalletBalanceUpdatedEvent } from '../domain/events/wallet-balance-updated.event';
 
 import { WalletRepository } from '../infrastructure/wallet.repository';
+import type { WalletPort } from './ports/wallet.port';
+
+export type PendingCommissionUpdate = {
+  userId: string;
+  action: 'add' | 'subtract';
+  amount: number;
+};
 
 @Injectable()
-export class WalletService {
+export class WalletService implements WalletPort {
   private readonly logger = new Logger(WalletService.name);
 
   constructor(
     private readonly walletRepository: WalletRepository,
     private readonly eventBus: EventBus,
+    private readonly dataSource: DataSource,
   ) {}
 
-  async getOrCreateWallet(userId: string, manager?: EntityManager): Promise<EmployeeWallet> {
-    if (manager) {
-      return this.getOrCreateWalletWithManager(manager, userId);
-    }
-    // If no manager provided, we'll need to handle it.
-    // Ideally this should be transactional, but for read/create idempotent operation it's okay-ish with unique constraints.
-    // However, to keep it safe and strictly follow previous pattern, we might need a transaction runner or just rely on repository.
-    // Given the original code used dataSource.transaction, we should probably keep that pattern in the caller or inject DataSource found in FinanceModule.
-    // For simplicity in refactor, let's stick to repository for non-transactional read, but ideally use manager if provided.
-
-    // Original used dataSource.transaction wrapping getOrCreateWalletWithManager.
-    // We will assume the caller manages transaction if they pass a manager.
-    // If not, we do a simple check-then-create which might have race conditions without lock.
-    // But since this is a refactor, let's keep the logic close to original but maybe cleaner.
-    // Let's rely on `getOrCreateWalletWithManager` being the primary internal method.
-
-    // Since we don't have DataSource injected here (to avoid bloat), we might need to rely on the caller to start transaction if they want strict locking.
-    // OR we inject DataSource. Let's start simple.
-    // OR we inject DataSource. Let's start simple.
-    let wallet = await this.walletRepository.findOne({
-      where: { userId },
-    });
-
-    if (!wallet) {
-      try {
-        wallet = this.walletRepository.create({
-          userId,
-          pendingBalance: 0,
-          payableBalance: 0,
-        });
-        wallet = await this.walletRepository.save(wallet);
-      } catch (error) {
-        // Handle race condition if unique constraint exists
-        if (isUniqueViolation(error)) {
-          // Postgres unique_violation
-          wallet = await this.walletRepository.findOne({
-            where: { userId },
-          });
-          if (!wallet) throw error; // Should not happen
-        } else {
-          throw error;
-        }
-      }
-    }
-    return wallet;
+  /**
+   * Read-or-create wallet. Always runs inside a DB transaction with a
+   * pessimistic lock so concurrent creates cannot race past the unique index.
+   * Prefer {@link getOrCreateWalletWithManager} when already inside a TX.
+   */
+  async getOrCreateWallet(userId: string): Promise<EmployeeWallet> {
+    return this.dataSource.transaction((manager) => this.getOrCreateWalletWithManager(manager, userId));
   }
 
   async getOrCreateWalletWithManager(manager: EntityManager, userId: string): Promise<EmployeeWallet> {
@@ -107,7 +78,15 @@ export class WalletService {
     });
   }
 
-  async getAllWallets(query: PaginationDto = new PaginationDto()): Promise<EmployeeWallet[]> {
+  async getWalletById(id: string): Promise<EmployeeWallet | null> {
+    // TenantAwareRepository scopes by ALS tenantId — cross-tenant ids return null.
+    return this.walletRepository.findOne({
+      where: { id },
+      relations: ['user'],
+    });
+  }
+
+  async getAllWallets(query: CombinedPaginationDto = new CombinedPaginationDto()): Promise<EmployeeWallet[]> {
     return this.walletRepository.find({
       relations: ['user'],
       skip: query.getSkip(),
@@ -131,8 +110,8 @@ export class WalletService {
 
   /**
    * Add pending commission to a user's wallet.
+   * Collects WalletBalanceUpdatedEvent for publish-after-commit by the outer TX.
    * @requires MUST be called within an active transaction context
-   * @throws Error if called outside transaction
    */
   async addPendingCommission(manager: EntityManager, userId: string, amount: number): Promise<EmployeeWallet> {
     if (amount <= 0) {
@@ -143,8 +122,8 @@ export class WalletService {
     wallet.pendingBalance = MathUtils.add(oldBalance, Number(amount));
     const savedWallet = await manager.save(wallet);
 
-    // Publish event after transaction commits
-    this.eventBus.publish(
+    DomainEventsCollector.collect(
+      manager,
       new WalletBalanceUpdatedEvent(
         userId,
         wallet.tenantId,
@@ -160,10 +139,8 @@ export class WalletService {
 
   /**
    * Subtract pending commission from a user's wallet.
-   * Used when reassigning a task to reverse the old user's commission.
+   * Collects WalletBalanceUpdatedEvent for publish-after-commit by the outer TX.
    * @requires MUST be called within an active transaction context
-   * @throws Error if called outside transaction
-   * @throws BadRequestException if subtraction would result in negative balance
    */
   async subtractPendingCommission(manager: EntityManager, userId: string, amount: number): Promise<EmployeeWallet> {
     if (amount <= 0) {
@@ -189,8 +166,8 @@ export class WalletService {
     wallet.pendingBalance = newBalance;
     const savedWallet = await manager.save(wallet);
 
-    // Publish event after transaction commits
-    this.eventBus.publish(
+    DomainEventsCollector.collect(
+      manager,
       new WalletBalanceUpdatedEvent(
         userId,
         wallet.tenantId,
@@ -205,9 +182,112 @@ export class WalletService {
   }
 
   /**
+   * Apply multiple pending commission updates in deterministic lock order
+   * (sorted by userId) to prevent deadlocks. Events are collected for
+   * publish-after-commit.
+   */
+  async batchPendingCommissionUpdates(
+    manager: EntityManager,
+    updates: PendingCommissionUpdate[],
+  ): Promise<EmployeeWallet[]> {
+    if (updates.length === 0) {
+      return [];
+    }
+
+    const sorted = [...updates].sort((a, b) => a.userId.localeCompare(b.userId));
+    const walletsByUser = await this.lockWalletsForBatch(manager, sorted);
+
+    for (const update of sorted) {
+      const wallet = walletsByUser.get(update.userId);
+      if (!wallet) {
+        throw new NotFoundException({
+          code: 'wallet.not_found_for_user',
+          args: { userId: update.userId },
+        });
+      }
+      this.applyPendingCommissionUpdate(manager, wallet, update);
+    }
+
+    const uniqueWallets = [...walletsByUser.values()];
+    const saved = await manager.save(EmployeeWallet, uniqueWallets);
+    return Array.isArray(saved) ? saved : [saved];
+  }
+
+  private async lockWalletsForBatch(
+    manager: EntityManager,
+    sorted: PendingCommissionUpdate[],
+  ): Promise<Map<string, EmployeeWallet>> {
+    const walletsByUser = new Map<string, EmployeeWallet>();
+    for (const update of sorted) {
+      if (walletsByUser.has(update.userId)) {
+        continue;
+      }
+      const wallet = await this.getWalletWithLock(
+        manager,
+        update.userId,
+        'batchPendingCommissionUpdates',
+        update.action === 'add',
+      );
+      walletsByUser.set(update.userId, wallet);
+    }
+    return walletsByUser;
+  }
+
+  private applyPendingCommissionUpdate(
+    manager: EntityManager,
+    wallet: EmployeeWallet,
+    update: PendingCommissionUpdate,
+  ): void {
+    if (update.amount <= 0) {
+      throw new BadRequestException('wallet.commission_must_be_positive');
+    }
+
+    if (update.action === 'add') {
+      const oldBalance = Number(wallet.pendingBalance);
+      wallet.pendingBalance = MathUtils.add(oldBalance, Number(update.amount));
+      DomainEventsCollector.collect(
+        manager,
+        new WalletBalanceUpdatedEvent(
+          update.userId,
+          wallet.tenantId,
+          oldBalance,
+          Number(wallet.pendingBalance),
+          'pending',
+          'Commission added',
+        ),
+      );
+      return;
+    }
+
+    const currentBalance = Number(wallet.pendingBalance);
+    const newBalance = MathUtils.subtract(currentBalance, Number(update.amount));
+    if (newBalance < 0) {
+      this.logger.error(
+        `[ACCOUNTING_ANOMALY] Wallet balance would be negative for user ${update.userId}: ` +
+          `pendingBalance=${currentBalance}, subtraction=${update.amount}, result=${newBalance}.`,
+      );
+      throw new BadRequestException(
+        `wallet.insufficient_pending_balance: Cannot subtract ${update.amount} from balance of ${currentBalance}`,
+      );
+    }
+    wallet.pendingBalance = newBalance;
+    DomainEventsCollector.collect(
+      manager,
+      new WalletBalanceUpdatedEvent(
+        update.userId,
+        wallet.tenantId,
+        currentBalance,
+        newBalance,
+        'pending',
+        'Commission subtracted',
+      ),
+    );
+  }
+
+  /**
    * Move commission from pending to payable balance.
+   * Collects WalletBalanceUpdatedEvent for publish-after-commit by the outer TX.
    * @requires MUST be called within an active transaction context
-   * @throws Error if called outside transaction
    */
   async moveToPayable(manager: EntityManager, userId: string, amount: number): Promise<EmployeeWallet> {
     if (amount <= 0) {
@@ -230,8 +310,8 @@ export class WalletService {
     wallet.payableBalance = MathUtils.add(oldPayable, transferAmount);
     const savedWallet = await manager.save(wallet);
 
-    // Publish event after transaction commits
-    this.eventBus.publish(
+    DomainEventsCollector.collect(
+      manager,
       new WalletBalanceUpdatedEvent(
         userId,
         wallet.tenantId,
@@ -248,6 +328,7 @@ export class WalletService {
   /**
    * Directly add commission to payable balance without requiring a pending balance.
    * Use for legacy task assignments where commission was not tracked through pending.
+   * Collects WalletBalanceUpdatedEvent for publish-after-commit by the outer TX.
    * @requires MUST be called within an active transaction context
    */
   async addToPayableBalance(manager: EntityManager, userId: string, amount: number): Promise<EmployeeWallet> {
@@ -259,7 +340,8 @@ export class WalletService {
     wallet.payableBalance = MathUtils.add(oldPayable, amount);
     const savedWallet = await manager.save(wallet);
 
-    this.eventBus.publish(
+    DomainEventsCollector.collect(
+      manager,
       new WalletBalanceUpdatedEvent(
         userId,
         wallet.tenantId,
@@ -275,8 +357,8 @@ export class WalletService {
 
   /**
    * Reset payable balance to zero after payout.
+   * Collects WalletBalanceUpdatedEvent for publish-after-commit by the outer TX.
    * @requires MUST be called within an active transaction context
-   * @throws Error if called outside transaction
    */
   async resetPayableBalance(manager: EntityManager, userId: string): Promise<EmployeeWallet> {
     const wallet = await this.getWalletWithLock(manager, userId, 'resetPayableBalance');
@@ -284,9 +366,9 @@ export class WalletService {
     wallet.payableBalance = 0;
     const savedWallet = await manager.save(wallet);
 
-    // Publish event after transaction commits (only if there was a balance to reset)
     if (oldBalance > 0) {
-      this.eventBus.publish(
+      DomainEventsCollector.collect(
+        manager,
         new WalletBalanceUpdatedEvent(
           userId,
           wallet.tenantId,
@@ -304,11 +386,9 @@ export class WalletService {
   /**
    * Refund payable balance after a failed payout.
    * @requires MUST be called within an active transaction context
-   * @throws Error if called outside transaction
    */
   async refundPayableBalance(manager: EntityManager, userId: string, amount: number): Promise<EmployeeWallet> {
     if (amount <= 0) {
-      // If amount is 0, nothing to refund, but we should validate
       return this.getOrCreateWalletWithManager(manager, userId);
     }
 
@@ -317,6 +397,17 @@ export class WalletService {
     wallet.payableBalance = MathUtils.add(Number(wallet.payableBalance), amount);
     this.logger.log(`Refunded $${amount} to user ${userId} payable balance`);
     return manager.save(wallet);
+  }
+
+  /**
+   * Publish events drained from a manager after the outer transaction commits.
+   * Used by workflows that own `DataSource.transaction` directly (not TenantScopedManager).
+   */
+  publishDrainedEvents(manager: EntityManager): void {
+    const events = DomainEventsCollector.drain(manager);
+    for (const event of events) {
+      this.eventBus.publish(event);
+    }
   }
 
   /**

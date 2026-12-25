@@ -11,6 +11,7 @@
   "serialization_error": "Échec de la sérialisation des données",
   "message_unavailable": "Une erreur s'est produite. Veuillez réessayer.",
   "repository_not_provided": "L'accès au référentiel n'est pas configuré",
+  "soft_delete_unsupported": "La suppression logique n'est pas prise en charge pour cette entité",
   "unsafe_tenant_query": "Requête de locataire invalide",
   "invalid_tenant_query_parameters": "Paramètres de requête de locataire invalides",
   "too_many_ids": "Trop d'identifiants dans la requête",

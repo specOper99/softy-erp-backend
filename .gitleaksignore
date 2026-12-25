@@ -1,0 +1,7 @@
+# Checked by hand, none is a secret. One exact finding per line: commit:file:rule:line.
+# SHA-256 checksum of openapi.json
+7e8ffd329cd3e825ab998123be44e834fa89a948:packages/contracts/manifest.json:generic-api-key:5
+# Made-up idempotency key in a unit test
+7e8ffd329cd3e825ab998123be44e834fa89a948:src/modules/bookings/application/bookings-payments.service.spec.ts:generic-api-key:216
+# Made-up signing secret for a throwaway test database
+7e8ffd329cd3e825ab998123be44e834fa89a948:src/modules/auth/auth-refresh.integration.spec.ts:generic-api-key:19

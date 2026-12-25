@@ -10,9 +10,9 @@
   - **P2 (Medium)**: Internal vulnerability, suspicious but blocked activity.
 
 ### Roles
-- **Incident Commander (IC)**: [Name/Role] (e.g., CTO or Lead DevOps)
-- **Scribe**: [Name/Role] (Documenting timeline)
-- **Subject Matter Expert (SME)**: [Name/Role] (Engineer closest to the affected system)
+- **Incident Commander (IC)**: [TBD-Platform] (e.g., CTO or Lead DevOps)
+- **Scribe**: [TBD-Platform] (Documenting timeline)
+- **Subject Matter Expert (SME)**: [TBD-Platform] (Engineer closest to the affected system)
 
 ## 2. Containment
 **Objective**: Stop the bleeding.

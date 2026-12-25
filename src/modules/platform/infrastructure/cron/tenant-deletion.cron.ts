@@ -23,16 +23,18 @@ export class TenantDeletionCron {
 
   @Cron(CronExpression.EVERY_HOUR)
   async processDueDeletions(): Promise<void> {
-    const result = await this.distributedLockService.withLock('tenant-deletion-cron', async () => this.processBatch(), {
-      ttl: 300_000,
-    });
+    const result = await this.distributedLockService.withLock(
+      'tenant-deletion-cron',
+      async (signal) => this.processBatch(signal),
+      { ttl: 300_000 },
+    );
 
     if (result === null) {
       this.logger.debug('Skipping tenant deletion cron: another instance holds the lock');
     }
   }
 
-  async processBatch(): Promise<{ processed: number }> {
+  async processBatch(signal?: AbortSignal): Promise<{ processed: number }> {
     const dueTenants = await this.tenantRepository
       .createQueryBuilder('tenant')
       .where('tenant.status = :status', { status: TenantStatus.PENDING_DELETION })
@@ -45,6 +47,7 @@ export class TenantDeletionCron {
     let processed = 0;
 
     for (const tenant of dueTenants) {
+      if (signal?.aborted) break; // The lock was lost; another instance goes on with the rest.
       try {
         const executed = await this.executorService.executeScheduledDeletion(tenant.id, 'system');
         if (executed) {

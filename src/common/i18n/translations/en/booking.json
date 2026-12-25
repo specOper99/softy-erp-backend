@@ -27,7 +27,7 @@
   "refund_only_confirmed_or_completed": "Refunds are only allowed for confirmed or completed bookings",
   "refund_exceeds_amount_paid": "Refund amount exceeds amount paid",
   "payment_only_confirmed_or_completed": "Payments are only allowed for confirmed or completed bookings",
-  "payment_idempotency_conflict": "This payment idempotency key was already used for a different booking",
+  "payment_idempotency_conflict": "This idempotency key was already used for a different payment or refund",
   "payment_exceeds_balance_due": "Payment amount exceeds the remaining balance due",
   "payment_amount_must_be_positive": "Payment amount must be greater than zero",
   "already_fully_paid": "Booking is already fully paid",
@@ -40,5 +40,8 @@
   "invalid_time_format": "Invalid time {time}. Use HH:mm format.",
   "skip_availability_admin_only": "Only administrators can skip the availability check",
   "processing_type_package_mismatch": "One or more selected processing types do not belong to the chosen package",
-  "staff_conflict": "The selected time slot has a staff scheduling conflict. Please choose a different time."
+  "staff_conflict": "The selected time slot has a staff scheduling conflict. Please choose a different time.",
+  "services_locked_after_confirm": "Services can only be changed while the booking is a draft",
+  "delete_requires_cancel": "Only a draft with no payments can be deleted. Cancel this booking instead.",
+  "assigned_staff_conflict": "Staff assigned to this booking are on another booking or on leave at that time"
 }

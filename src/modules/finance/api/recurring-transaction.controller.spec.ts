@@ -2,7 +2,7 @@ import { Reflector } from '@nestjs/core';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { createMockRecurringTransaction } from '../../../../test/helpers/mock-factories';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import type { CreateRecurringTransactionDto, UpdateRecurringTransactionDto } from './dto/recurring-transaction.dto';
 import type { RecurringTransaction } from '../domain/entities/recurring-transaction.entity';
 import { RecurringFrequency, RecurringStatus } from '../domain/entities/recurring-transaction.entity';
@@ -74,7 +74,7 @@ describe('RecurringTransactionController', () => {
     it('should return all recurring transactions', async () => {
       service.findAll.mockResolvedValue([mockRecurringTransaction] as unknown as RecurringTransaction[]);
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
       query.page = 1;
       query.limit = 20;
       const result = await controller.findAll(query);

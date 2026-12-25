@@ -5,6 +5,7 @@ WORKDIR /app
 
 # Install dependencies (lockfile must stay compatible with npm 10+ — see package.json packageManager)
 COPY package*.json ./
+COPY packages ./packages
 RUN npm install -g npm@11.12.1 \
     && HUSKY=0 NODE_ENV=development npm ci --include=dev
 
@@ -18,6 +19,11 @@ RUN npm prune --omit=dev && npm pkg delete devDependencies scripts.prepare
 # Production stage - node:22-alpine for shell support (required for migration entrypoint)
 FROM node:22-alpine AS production
 
+# Take Alpine's security updates, and leave out npm: the server never uses it, and the copy
+# bundled with Node brings its own vulnerable packages. Migrations: node dist/database/migrate.js
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+
 # Set working directory
 WORKDIR /app
 
@@ -28,6 +34,8 @@ RUN addgroup -g 65532 -S nonroot && adduser -u 65532 -S nonroot -G nonroot
 # Copy built application from builder
 COPY --from=builder --chown=65532:65532 /app/dist ./dist
 COPY --from=builder --chown=65532:65532 /app/node_modules ./node_modules
+# node_modules/@softy/* are links into this folder.
+COPY --from=builder --chown=65532:65532 /app/packages ./packages
 COPY --from=builder --chown=65532:65532 /app/package*.json ./
 
 # Create writable logs directory for Winston file transport (production)

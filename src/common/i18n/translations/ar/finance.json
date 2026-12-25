@@ -16,5 +16,8 @@
   "category_has_children": "لا يمكن حذف فئة تحتوي على فئات فرعية",
   "invoice_not_found": "الفاتورة ذات المعرف {id} غير موجودة",
   "transaction_not_found": "المعاملة ذات المعرف {id} غير موجودة",
-  "recurring_not_found": "المعاملة المتكررة غير موجودة"
+  "recurring_not_found": "المعاملة المتكررة غير موجودة",
+  "booking_payment_requires_booking_endpoint": "سجّل دفعات الحجز ومبالغه المستردة من صفحة الحجز نفسه، وليس كمعاملة يدوية",
+  "payout_already_processed": "تمت معالجة هذه الدفعة بالفعل. حدّث الصفحة لرؤية حالتها الحالية",
+  "void_on_cancelled_booking": "أُلغي هذا الحجز وتم عكس مدفوعاته بالفعل، لذلك لا يمكن إلغاء هذا القيد مرة أخرى"
 }

@@ -9,6 +9,10 @@ const GLOBAL_FILE_ALLOWLIST = [
     file: 'src/common/services/outbox-relay.service.ts',
     reason: 'Outbox relay is intentionally global infrastructure processing.',
   },
+  {
+    file: 'src/common/services/soft-delete-retention.service.ts',
+    reason: 'Soft-delete retention sweeper is intentionally cross-tenant infrastructure.',
+  },
 ] as const;
 
 interface Violation {
@@ -44,52 +48,49 @@ function getAllFiles(dirPath: string, files: string[] = []): string[] {
   return files;
 }
 
-function collectTenantOwnedEntities(files: string[]): Set<string> {
-  const tenantOwned = new Set<string>();
+function collectNamedExports(
+  files: string[],
+  filePredicate: (file: string) => boolean,
+  contentPredicate: (content: string) => boolean,
+): Set<string> {
+  const names = new Set<string>();
+  const classExportPattern = /export\s+class\s+(\w+)/g;
 
   for (const file of files) {
-    if (!file.endsWith('.entity.ts')) {
+    if (!filePredicate(file)) {
       continue;
     }
 
     const content = fs.readFileSync(file, 'utf-8');
-    if (!/\btenantId\b/.test(content)) {
+    if (!contentPredicate(content)) {
       continue;
     }
 
-    const classMatches = content.matchAll(/export\s+class\s+([A-Za-z0-9_]+)/g);
+    const classMatches = Array.from(content.matchAll(classExportPattern));
     for (const match of classMatches) {
       if (match[1]) {
-        tenantOwned.add(match[1]);
+        names.add(match[1]);
       }
     }
   }
 
-  return tenantOwned;
+  return names;
+}
+
+function collectTenantOwnedEntities(files: string[]): Set<string> {
+  return collectNamedExports(
+    files,
+    (file) => file.endsWith('.entity.ts'),
+    (content) => /\btenantId\b/.test(content),
+  );
 }
 
 function collectTenantAwareRepositories(files: string[]): Set<string> {
-  const repositoryNames = new Set<string>();
-
-  for (const file of files) {
-    if (!file.endsWith('.repository.ts')) {
-      continue;
-    }
-
-    const content = fs.readFileSync(file, 'utf-8');
-    if (!/extends\s+TenantAwareRepository\s*</.test(content)) {
-      continue;
-    }
-
-    const classMatches = content.matchAll(/export\s+class\s+([A-Za-z0-9_]+)/g);
-    for (const match of classMatches) {
-      if (match[1]) {
-        repositoryNames.add(match[1]);
-      }
-    }
-  }
-
-  return repositoryNames;
+  return collectNamedExports(
+    files,
+    (file) => file.endsWith('.repository.ts'),
+    (content) => /extends\s+TenantAwareRepository\s*</.test(content),
+  );
 }
 
 function isAsyncBoundaryFile(filePath: string, content: string): boolean {
@@ -120,7 +121,7 @@ function findTenantPersistenceSignals(
   tenantOwnedEntities: Set<string>,
   tenantAwareRepositories: Set<string>,
 ): { line: number; content: string } | null {
-  const ctorTypePattern = /private\s+readonly\s+[A-Za-z0-9_]+\s*:\s*([A-Za-z0-9_]+)/g;
+  const ctorTypePattern = /private\s+readonly\s+\w+\s*:\s*(\w+)/g;
   let ctorMatch: RegExpExecArray | null;
   while ((ctorMatch = ctorTypePattern.exec(source)) !== null) {
     const typeName = ctorMatch[1];
@@ -129,7 +130,7 @@ function findTenantPersistenceSignals(
     }
 
     if (tenantAwareRepositories.has(typeName)) {
-      const line = getLineForPattern(lines, new RegExp(`\\b${typeName}\\b`));
+      const line = getLineForPattern(lines, new RegExp(String.raw`\b${typeName}\b`));
       return {
         line,
         content: (lines[line - 1] ?? '').trim(),
@@ -137,7 +138,7 @@ function findTenantPersistenceSignals(
     }
   }
 
-  const entityPattern = /(?:@InjectRepository\(|Repository\s*<|getRepository\s*\()\s*([A-Za-z0-9_]+)/g;
+  const entityPattern = /(?:@InjectRepository\(|Repository\s*<|getRepository\s*\()\s*(\w+)/g;
   let entityMatch: RegExpExecArray | null;
   while ((entityMatch = entityPattern.exec(source)) !== null) {
     const entityName = entityMatch[1];
@@ -145,7 +146,7 @@ function findTenantPersistenceSignals(
       continue;
     }
 
-    const line = getLineForPattern(lines, new RegExp(`\\b${entityName}\\b`));
+    const line = getLineForPattern(lines, new RegExp(String.raw`\b${entityName}\b`));
     return {
       line,
       content: (lines[line - 1] ?? '').trim(),
@@ -209,26 +210,26 @@ function sortViolations(violations: Violation[]): Violation[] {
 }
 
 function buildReport(violations: Violation[], scannedBoundaryFileCount: number): string {
-  const lines: string[] = [];
-  lines.push('Tenant Async Boundary Report');
-  lines.push(`Scanned async boundary files: ${scannedBoundaryFileCount}`);
-  lines.push(`Violations: ${violations.length}`);
-  lines.push('');
-  lines.push('Rule:');
-  lines.push(
+  const lines: string[] = [
+    'Tenant Async Boundary Report',
+    `Scanned async boundary files: ${scannedBoundaryFileCount}`,
+    `Violations: ${violations.length}`,
+    '',
+    'Rule:',
     '- Handlers/processors/cron that touch tenant-scoped persistence must establish TenantContextService.run(tenantId, ...).',
-  );
-  lines.push('');
-  lines.push('Violations:');
+    '',
+    'Violations:',
+  ];
 
   for (const violation of violations) {
-    lines.push(`- ${violation.file}:${violation.line} [${violation.rule}]`);
-    lines.push(`  ${violation.message}`);
-    lines.push(`  ${violation.content}`);
+    lines.push(
+      `- ${violation.file}:${violation.line} [${violation.rule}]`,
+      `  ${violation.message}`,
+      `  ${violation.content}`,
+    );
   }
 
-  lines.push('');
-  lines.push('Global allowlist:');
+  lines.push('', 'Global allowlist:');
   for (const entry of GLOBAL_FILE_ALLOWLIST) {
     lines.push(`- ${entry.file} -> ${entry.reason}`);
   }

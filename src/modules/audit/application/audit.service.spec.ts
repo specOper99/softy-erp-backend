@@ -118,6 +118,26 @@ describe('AuditService', () => {
       );
     });
 
+    it('keeps dates readable', async () => {
+      await service.log({ ...logData, newValues: { eventDate: new Date('2026-05-10T10:00:00Z') } });
+
+      expect(auditQueue.add).toHaveBeenCalledWith(
+        'log',
+        expect.objectContaining({ newValues: { eventDate: '2026-05-10T10:00:00.000Z' } }),
+        expect.any(Object),
+      );
+    });
+
+    it('fills in who is signed in, unless the caller names someone', async () => {
+      jest.spyOn(TenantContextService, 'getCurrentUserIdOrNull').mockReturnValue('user-1');
+
+      await service.log(logData);
+      await service.log({ ...logData, userId: 'user-2' });
+
+      const recorded = auditQueue.add.mock.calls.map(([, data]) => (data as { userId?: string }).userId);
+      expect(recorded).toEqual(['user-1', 'user-2']);
+    });
+
     it('should handle queue errors gracefully', async () => {
       auditQueue.add.mockRejectedValue(new Error('Queue Error'));
       // Should not throw

@@ -3,7 +3,7 @@ import { Test } from '@nestjs/testing';
 import { MfaLoginController } from './mfa-login.controller';
 import { PlatformAuthService } from '../../application/platform-auth.service';
 import type { MFAVerifyLoginDto, PlatformAuthResponseDto } from '../dto';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { AuthThrottlerGuard } from '../../../../common/guards/auth-throttler.guard';
 
 describe('MfaLoginController', () => {
   let controller: MfaLoginController;
@@ -18,7 +18,7 @@ describe('MfaLoginController', () => {
       controllers: [MfaLoginController],
       providers: [{ provide: PlatformAuthService, useValue: authService }],
     })
-      .overrideGuard(ThrottlerGuard)
+      .overrideGuard(AuthThrottlerGuard)
       .useValue({ canActivate: () => true })
       .compile();
 

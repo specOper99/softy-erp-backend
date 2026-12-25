@@ -27,6 +27,24 @@ export class CursorPaginationHelper {
     }
   }
 
+  private static exactDateSql<T extends ObjectLiteral>(qb: SelectQueryBuilder<T>, dateField: string): string {
+    const metadata = qb.expressionMap.mainAlias?.metadata;
+    const column = metadata?.findColumnWithPropertyName(dateField);
+    if (!metadata || !column) {
+      throw new RuntimeFailure('cursor-pagination: unknown date column');
+    }
+    const table = metadata.tablePath
+      .split('.')
+      .map((part) => `"${part}"`)
+      .join('.');
+    const field = `"cursor_row"."${column.databaseName}"`;
+
+    return `COALESCE((
+      SELECT ${field} FROM ${table} "cursor_row"
+      WHERE "cursor_row"."id" = :id AND ${field} >= :date AND ${field} < CAST(:date AS timestamptz) + INTERVAL '1 millisecond'
+    ), CAST(:date AS timestamptz) + INTERVAL '999 microseconds')`;
+  }
+
   static async paginate<T extends EntityWithTimestamps>(
     qb: SelectQueryBuilder<T>,
     options: CursorPaginationOptions<T>,
@@ -65,10 +83,13 @@ export class CursorPaginationHelper {
     if (cursor) {
       const { date, id } = decodeCursor(cursor);
 
-      qb.andWhere(`(${alias}.${dateField} < :date OR (${alias}.${dateField} = :date AND ${alias}.id < :id))`, {
-        date,
-        id,
-      });
+      // The cursor holds milliseconds but Postgres stores microseconds, so read the exact value back from the
+      // cursor's row. If that row is gone or its date has moved, fall back to the end of the cursor's millisecond.
+      const position = CursorPaginationHelper.exactDateSql(qb, dateField);
+      qb.andWhere(
+        `(${alias}.${dateField} < ${position} OR (${alias}.${dateField} = ${position} AND ${alias}.id < :id))`,
+        { date, id },
+      );
     }
 
     const items = await qb.getMany();

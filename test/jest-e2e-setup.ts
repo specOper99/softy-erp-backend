@@ -1,15 +1,129 @@
-import { EventEmitter } from 'events';
+import { EventEmitter } from 'node:events';
+import * as promClient from 'prom-client';
 
 /**
- * E2E-specific Jest setup.
- * This file contains mocks and logic designed to prevent background processes
- * from hanging in the E2E environment.
+ * E2E-specific Jest setup. Environment and guards come from jest-environment-setup.ts, which runs first.
+ * Mocks background processes (cron, Redis, S3) so they do not hang the suite.
+ *
+ * Helpers are function declarations so Jest-hoisted mock factories can close over them
+ * without require() (eslint) or deep nesting (Sonar S2004 / S2094).
  */
 
-// Mock ScheduleModule to prevent cron jobs, intervals, and timeouts from leaking
+type MockCtor<T extends object = object> = new (...args: unknown[]) => T;
+type RedisLike = EventEmitter & Record<string, unknown>;
+
+function mockCtor<T extends object = object>(label: string): MockCtor<T> {
+  return class MockStub {
+    readonly __mockLabel = label;
+    constructor(public readonly input?: unknown) {}
+  } as unknown as MockCtor<T>;
+}
+
+function delayedNull(ms: number): () => Promise<null> {
+  return () => new Promise((resolve) => setTimeout(() => resolve(null), ms));
+}
+
+function attachRedisCoreMethods(instance: RedisLike): void {
+  instance.on = jest.fn();
+  instance.once = jest.fn();
+  instance.status = 'ready';
+  instance.connect = jest.fn().mockResolvedValue(undefined);
+  instance.ping = jest.fn().mockResolvedValue('PONG');
+  instance.quit = jest.fn().mockResolvedValue('OK');
+  instance.disconnect = jest.fn();
+  instance.sendCommand = jest.fn().mockResolvedValue({});
+  instance.info = jest.fn().mockResolvedValue('redis_version:7.0.0');
+  instance.defineCommand = jest.fn(function defineCommand(name: string) {
+    instance[name] = jest.fn().mockResolvedValue([]);
+  });
+}
+
+function attachRedisKeyMethods(instance: RedisLike): void {
+  instance.set = jest.fn().mockResolvedValue('OK');
+  instance.get = jest.fn().mockResolvedValue(null);
+  instance.del = jest.fn().mockResolvedValue(0);
+  instance.exists = jest.fn().mockResolvedValue(0);
+  instance.eval = jest.fn().mockResolvedValue(1);
+  instance.expire = jest.fn().mockResolvedValue(1);
+  instance.ttl = jest.fn().mockResolvedValue(-1);
+  instance.incr = jest.fn().mockResolvedValue(1);
+  instance.decr = jest.fn().mockResolvedValue(0);
+  instance.keys = jest.fn().mockResolvedValue([]);
+  instance.flushdb = jest.fn().mockResolvedValue('OK');
+}
+
+function attachRedisHashListMethods(instance: RedisLike): void {
+  instance.hset = jest.fn().mockResolvedValue(1);
+  instance.hget = jest.fn().mockResolvedValue(null);
+  instance.hgetall = jest.fn().mockResolvedValue({});
+  instance.sadd = jest.fn().mockResolvedValue(1);
+  instance.srem = jest.fn().mockResolvedValue(1);
+  instance.smembers = jest.fn().mockResolvedValue([]);
+  instance.sismember = jest.fn().mockResolvedValue(0);
+  instance.lpush = jest.fn().mockResolvedValue(1);
+  instance.rpop = jest.fn().mockResolvedValue(null);
+  instance.llen = jest.fn().mockResolvedValue(0);
+}
+
+function attachRedisSortedSetMethods(instance: RedisLike): void {
+  instance.zadd = jest.fn().mockResolvedValue(1);
+  instance.zrem = jest.fn().mockResolvedValue(1);
+  instance.zrange = jest.fn().mockResolvedValue([]);
+  instance.zrangebyscore = jest.fn().mockResolvedValue([]);
+  instance.zcard = jest.fn().mockResolvedValue(0);
+  // BullMQ blocking pops — short delay avoids busy-loop while still resolving.
+  instance.bzpopmin = jest.fn().mockImplementation(delayedNull(50));
+  instance.bzpopmax = jest.fn().mockImplementation(delayedNull(50));
+  instance.zpopmin = jest.fn().mockResolvedValue([]);
+  instance.zpopmax = jest.fn().mockResolvedValue([]);
+}
+
+/**
+ * Proper constructor (not a factory returning a detached object) so
+ * `instanceof Redis` / `instanceof Cluster` in @nest-lab/throttler-storage-redis
+ * succeeds. A plain Object.create(...) return made the first check fail and the
+ * second throw: "Right-hand side of 'instanceof' is not an object" (Cluster was
+ * missing from the mock).
+ */
+class MockRedis extends EventEmitter {
+  constructor(..._args: unknown[]) {
+    super();
+    const instance = this as unknown as RedisLike;
+    attachRedisCoreMethods(instance);
+    attachRedisKeyMethods(instance);
+    attachRedisHashListMethods(instance);
+    attachRedisSortedSetMethods(instance);
+    instance.duplicate = jest.fn().mockImplementation(() => new MockRedis());
+  }
+}
+
+function createMemoryRedisStore() {
+  return Promise.resolve({
+    store: 'memory',
+    set: jest.fn(),
+    get: jest.fn(),
+    del: jest.fn(),
+    reset: jest.fn(),
+    mset: jest.fn(),
+    mget: jest.fn(),
+    mdel: jest.fn(),
+    keys: jest.fn(),
+    ttl: jest.fn(),
+  });
+}
+
+class MockS3Client {
+  readonly __mockLabel = 'S3Client';
+  send = jest.fn().mockResolvedValue({});
+  destroy = jest.fn();
+}
+
 jest.mock('@nestjs/schedule', () => ({
   ScheduleModule: {
-    forRoot: jest.fn().mockReturnValue({ module: class {}, providers: [] }),
+    forRoot: jest.fn().mockReturnValue({
+      module: mockCtor('ScheduleModuleStub'),
+      providers: [],
+    }),
   },
   CronExpression: {
     EVERY_10_SECONDS: '*/10 * * * * *',
@@ -21,153 +135,26 @@ jest.mock('@nestjs/schedule', () => ({
   Timeout: () => jest.fn(),
 }));
 
-// Mock Redis store to prevent persistent connections
 jest.mock('cache-manager-redis-yet', () => ({
-  redisStore: jest.fn().mockImplementation(() =>
-    Promise.resolve({
-      store: 'memory',
-      set: jest.fn(),
-      get: jest.fn(),
-      del: jest.fn(),
-      reset: jest.fn(),
-      mset: jest.fn(),
-      mget: jest.fn(),
-      mdel: jest.fn(),
-      keys: jest.fn(),
-      ttl: jest.fn(),
-    }),
-  ),
+  redisStore: jest.fn().mockImplementation(() => createMemoryRedisStore()),
 }));
 
-jest.mock('ioredis', () => {
-  const createMockRedis = function () {
-    const instance = Object.create(EventEmitter.prototype);
-    instance.on = jest.fn();
-    instance.once = jest.fn();
-    instance.set = jest.fn().mockResolvedValue('OK');
-    instance.eval = jest.fn().mockResolvedValue(1);
-    instance.exists = jest.fn().mockResolvedValue(0);
-    instance.quit = jest.fn().mockResolvedValue('OK');
-    instance.disconnect = jest.fn();
-    instance.duplicate = jest.fn().mockImplementation(() => createMockRedis());
-    instance.status = 'ready';
-    instance.connect = jest.fn().mockResolvedValue(undefined);
-    instance.ping = jest.fn().mockResolvedValue('PONG');
-    // Implement defineCommand to actually attach the command to the instance
-    // BullMQ registers commands (e.g., "dismiss", "moveToWaitingChildren") and later calls them by name
-    instance.defineCommand = jest.fn(function (name: string) {
-      instance[name] = jest.fn().mockResolvedValue([]);
-    });
-    instance.sendCommand = jest.fn().mockResolvedValue({});
-    instance.info = jest.fn().mockResolvedValue('redis_version:7.0.0');
-    instance.get = jest.fn().mockResolvedValue(null);
-    instance.hset = jest.fn().mockResolvedValue(1);
-    instance.hget = jest.fn().mockResolvedValue(null);
-    instance.hgetall = jest.fn().mockResolvedValue({});
-    instance.del = jest.fn().mockResolvedValue(0);
-    instance.expire = jest.fn().mockResolvedValue(1);
-    instance.ttl = jest.fn().mockResolvedValue(-1);
-    instance.sadd = jest.fn().mockResolvedValue(1);
-    instance.srem = jest.fn().mockResolvedValue(1);
-    instance.smembers = jest.fn().mockResolvedValue([]);
-    instance.sismember = jest.fn().mockResolvedValue(0);
-    instance.zadd = jest.fn().mockResolvedValue(1);
-    instance.zrem = jest.fn().mockResolvedValue(1);
-    instance.zrange = jest.fn().mockResolvedValue([]);
-    instance.zrangebyscore = jest.fn().mockResolvedValue([]);
-    instance.zcard = jest.fn().mockResolvedValue(0);
-    // BullMQ uses blocking sorted set commands
-    // Add delay to prevent busy-loop - BullMQ will poll with timeout, so we return null after delay
-    instance.bzpopmin = jest
-      .fn()
-      .mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 50)));
-    instance.bzpopmax = jest
-      .fn()
-      .mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(null), 50)));
-    instance.zpopmin = jest.fn().mockResolvedValue([]);
-    instance.zpopmax = jest.fn().mockResolvedValue([]);
-    instance.incr = jest.fn().mockResolvedValue(1);
-    instance.decr = jest.fn().mockResolvedValue(0);
-    instance.lpush = jest.fn().mockResolvedValue(1);
-    instance.rpop = jest.fn().mockResolvedValue(null);
-    instance.llen = jest.fn().mockResolvedValue(0);
-    instance.keys = jest.fn().mockResolvedValue([]);
-    instance.flushdb = jest.fn().mockResolvedValue('OK');
-    return instance;
-  };
+jest.mock('ioredis', () => ({
+  __esModule: true,
+  default: MockRedis,
+  Redis: MockRedis,
+  // ThrottlerStorageRedisService does `instanceof Cluster` after Redis check —
+  // undefined RHS throws under --experimental-vm-modules.
+  Cluster: MockRedis,
+}));
 
-  return {
-    __esModule: true,
-    default: createMockRedis,
-    Redis: createMockRedis,
-  };
-});
-
-// Mock AWS S3 to prevent socket leaks in connection pool
 jest.mock('@aws-sdk/client-s3', () => ({
-  S3Client: class {
-    send = jest.fn().mockResolvedValue({});
-    destroy = jest.fn();
-  },
-  PutObjectCommand: class {},
-  GetObjectCommand: class {},
-  DeleteObjectCommand: class {},
+  S3Client: MockS3Client,
+  PutObjectCommand: mockCtor('PutObjectCommand'),
+  GetObjectCommand: mockCtor('GetObjectCommand'),
+  DeleteObjectCommand: mockCtor('DeleteObjectCommand'),
 }));
 
-import * as dotenv from 'dotenv';
-import * as path from 'path';
-
-// 1. Load base .env file (if not already loaded)
-dotenv.config({ path: path.resolve(__dirname, '../.env') });
-
-// 2. Load .env.test file with overrides
-dotenv.config({
-  path: path.resolve(__dirname, '../.env.test'),
-  override: true,
-});
-
-// 3. Restore testcontainer DB settings (global-setup sets these before this file runs)
-// The .env.test override above would overwrite them, so we restore from globalThis.__DB_CONFIG__
-if (globalThis.__DB_CONFIG__) {
-  process.env.DB_HOST = globalThis.__DB_CONFIG__.host;
-  process.env.DB_PORT = String(globalThis.__DB_CONFIG__.port);
-  process.env.DB_USERNAME = globalThis.__DB_CONFIG__.username;
-  process.env.DB_PASSWORD = globalThis.__DB_CONFIG__.password;
-  process.env.DB_DATABASE = globalThis.__DB_CONFIG__.database;
-}
-
-// Ensure NODE_ENV is set to test
-process.env.NODE_ENV = 'test';
-
-process.env.DB_LOGGING = 'false';
-
-// Migrations and DB setup are now handled in jest-e2e-global-setup.ts
-
-// Verify critical test overrides
-if (process.env.DISABLE_RATE_LIMITING !== 'true') {
-  console.warn('WARNING: DISABLE_RATE_LIMITING is not true. E2E tests may fail with 429 errors.');
-}
-
-// Logic to ensure REDIS_URL is not set for E2E tests if it wasn't already deleted or empty
-if (process.env.REDIS_URL && process.env.REDIS_URL.trim() !== '') {
-  // If .env.test didn't empty it, we forcibly unset it to prevent leakage
-  // However, if .env.test explicitly set it to something valid for tests, we should respect it?
-  // For now, consistent behavior with previous setup: kill it to rely on mock.
-  // But wait, if user wants to use a test redis, they would put it in .env.test.
-  // So we should ONLY delete if it equals the production/default one?
-  // Safer to just comment this out if we trust .env.test, OR keep it but respect empty string.
-  // Current mock setup mocks 'cache-manager-redis-yet' ENTIRELY.
-  // So REDIS_URL presence implies the App might try to connect real redis if the mock failed or if other modules use it.
-  // The previous setup DELETED it.
-  // I will check if .env.test set it to empty string (which is what I did in the file).
-  // If it is empty string, we are good.
-}
-
-// We rely on the mock for redis, so getting rid of the env var completely is safe to avoid accidental connection attempts by non-mocked parts.
-delete process.env.REDIS_URL;
-
-// Clear Prometheus metrics registry before each test to prevent "already registered" errors
-import * as promClient from 'prom-client';
 beforeEach(() => {
   promClient.register.clear();
 });

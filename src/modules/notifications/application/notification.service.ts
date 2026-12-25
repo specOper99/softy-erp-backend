@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
 import { CreateNotificationDto, NotificationFilterDto } from '../api/dto/notification.dto';
 import { Notification } from '../domain/entities/notification.entity';
 import { NotificationRepository } from '../infrastructure/notification.repository';
@@ -9,9 +10,10 @@ export class NotificationService {
 
   constructor(private readonly notificationRepo: NotificationRepository) {}
 
-  async createNotification(dto: CreateNotificationDto): Promise<Notification> {
+  /** Pass `manager` to write in the caller's transaction (outbox consumers). */
+  async createNotification(dto: CreateNotificationDto, manager?: EntityManager): Promise<Notification> {
     const notification = this.notificationRepo.create(dto);
-    return this.notificationRepo.save(notification);
+    return manager ? manager.save(Notification, notification) : this.notificationRepo.save(notification);
   }
 
   async getUserNotifications(
@@ -66,13 +68,7 @@ export class NotificationService {
   }
 
   async markAllAsRead(userId: string): Promise<void> {
-    await this.notificationRepo
-      .createQueryBuilder('notification')
-      .update(Notification)
-      .set({ read: true, readAt: new Date() })
-      .andWhere('userId = :userId', { userId })
-      .andWhere('read = :read', { read: false })
-      .execute();
+    await this.notificationRepo.update({ userId, read: false }, { read: true, readAt: new Date() });
 
     this.logger.log(`Marked all notifications as read for user ${userId}`);
   }

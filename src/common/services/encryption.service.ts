@@ -30,7 +30,14 @@ export class EncryptionService implements OnModuleInit {
     const previousKey = this.configService.get<string>('ENCRYPTION_KEY_PREVIOUS');
     const previousVersion = this.configService.get<string>('ENCRYPTION_KEY_PREVIOUS_VERSION');
 
-    if (!currentKey) {
+    if (currentKey) {
+      this.currentVersion = currentVersion;
+      this.pendingKeys.push({ version: currentVersion, key: currentKey, salt: `softy-erp-${currentVersion}` });
+
+      if (previousKey && previousVersion) {
+        this.pendingKeys.push({ version: previousVersion, key: previousKey, salt: `softy-erp-${previousVersion}` });
+      }
+    } else {
       // CRITICAL: Encryption key MUST be configured in any environment except development/test
       const env = process.env.NODE_ENV;
       if (env !== 'development' && env !== 'test') {
@@ -40,13 +47,6 @@ export class EncryptionService implements OnModuleInit {
       // Use random key per process to prevent cross-process test data leakage
       this.currentVersion = 'dev';
       this.keys.set('dev', randomBytes(32));
-    } else {
-      this.currentVersion = currentVersion;
-      this.pendingKeys.push({ version: currentVersion, key: currentKey, salt: `softy-erp-${currentVersion}` });
-
-      if (previousKey && previousVersion) {
-        this.pendingKeys.push({ version: previousVersion, key: previousKey, salt: `softy-erp-${previousVersion}` });
-      }
     }
   }
 

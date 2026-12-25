@@ -23,6 +23,8 @@ describe('EmailProcessor', () => {
             sendEmailVerification: jest.fn().mockResolvedValue(undefined),
             sendNewDeviceLogin: jest.fn().mockResolvedValue(undefined),
             sendSuspiciousActivityAlert: jest.fn().mockResolvedValue(undefined),
+            sendCancellationEmail: jest.fn(),
+            sendPaymentReceipt: jest.fn(),
           },
         },
       ],
@@ -225,6 +227,18 @@ describe('EmailProcessor', () => {
       await processor.process(job);
 
       expect(mailService.sendPasswordReset).toHaveBeenCalled();
+    });
+
+    it.each(['booking-cancellation', 'payment-receipt'])('drops a leftover %s job without sending', async (type) => {
+      const job = {
+        id: '11',
+        data: { type, data: { tenantId: 'tenant-1', to: 'client@example.com' } },
+      } as unknown as Job<EmailJobData>;
+
+      await expect(processor.process(job)).resolves.toBeUndefined();
+
+      expect(mailService.sendCancellationEmail).not.toHaveBeenCalled();
+      expect(mailService.sendPaymentReceipt).not.toHaveBeenCalled();
     });
 
     it('should discard and fail when tenantId is missing', async () => {

@@ -1,16 +1,18 @@
 import { HeadBucketCommand, S3Client } from '@aws-sdk/client-s3';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { HealthCheckError, HealthIndicator, HealthIndicatorResult } from '@nestjs/terminus';
+import { HealthIndicatorResult, HealthIndicatorService } from '@nestjs/terminus';
 import { toErrorMessage } from '../../../../common/utils/error.util';
 
 @Injectable()
-export class S3HealthIndicator extends HealthIndicator {
-  private s3Client: S3Client;
-  private bucketName: string;
+export class S3HealthIndicator {
+  private readonly s3Client: S3Client;
+  private readonly bucketName: string;
 
-  constructor(private readonly configService: ConfigService) {
-    super();
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly healthIndicatorService: HealthIndicatorService,
+  ) {
     this.bucketName = this.configService.get<string>('S3_BUCKET') || 'softy-media';
 
     const endpoint = this.configService.get<string>('S3_ENDPOINT');
@@ -28,12 +30,12 @@ export class S3HealthIndicator extends HealthIndicator {
   }
 
   async isHealthy(key: string): Promise<HealthIndicatorResult> {
+    const check = this.healthIndicatorService.check(key);
     try {
       await this.s3Client.send(new HeadBucketCommand({ Bucket: this.bucketName }));
-      return this.getStatus(key, true, { bucket: this.bucketName });
+      return check.up({ bucket: this.bucketName });
     } catch (error) {
-      const message = toErrorMessage(error);
-      throw new HealthCheckError(`${key} check failed`, this.getStatus(key, false, { message }));
+      return check.down({ message: toErrorMessage(error) });
     }
   }
 }

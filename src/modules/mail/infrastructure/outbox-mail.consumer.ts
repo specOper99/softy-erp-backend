@@ -8,6 +8,9 @@ import {
 import { FlagsService } from '../../../common/flags/flags.service';
 import { ConsumerInboxService } from '../../../common/services/consumer-inbox.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { NotificationsService } from '../../notifications/application/notifications.service';
+import { NotificationType } from '../../notifications/domain/enums/notification.enum';
+import { UsersService } from '../../users/application/users.service';
 import { MailService } from '../application/mail.service';
 
 export const CONSUMER_NAME = 'outbox-mail-consumer';
@@ -47,6 +50,8 @@ export class OutboxMailConsumer {
     private readonly dataSource: DataSource,
     private readonly consumerInbox: ConsumerInboxService,
     private readonly mailService: MailService,
+    private readonly usersService: UsersService,
+    private readonly notificationsService: NotificationsService,
     @Optional() private readonly flagsService?: FlagsService,
   ) {}
 
@@ -78,7 +83,7 @@ export class OutboxMailConsumer {
         }
 
         // Throws → transaction rolls back → inbox not recorded → BullMQ can retry.
-        await this.dispatchMail(envelope);
+        await this.dispatchMail(envelope, tenantId);
 
         await this.consumerInbox.recordProcessed(CONSUMER_NAME, envelope.eventId, manager);
         this.logger.log(`Outbox mail dispatched for ${envelope.eventType} (${envelope.eventId})`);
@@ -86,7 +91,13 @@ export class OutboxMailConsumer {
     );
   }
 
-  private async dispatchMail(envelope: OutboxEventEnvelope): Promise<void> {
+  /** Staff can turn off email per notification type; clients have no such setting here. */
+  private async staffWantsEmail(tenantId: string, email: string, type: NotificationType): Promise<boolean> {
+    const user = email ? await this.usersService.findByEmail(email, tenantId) : null;
+    return user ? this.notificationsService.shouldSendEmail(user.id, type) : true;
+  }
+
+  private async dispatchMail(envelope: OutboxEventEnvelope, tenantId: string): Promise<void> {
     const payload = envelope.payload;
     const bookingId = asString(payload.bookingId, envelope.aggregateId);
 
@@ -123,6 +134,7 @@ export class OutboxMailConsumer {
         const startTime =
           payload.startTime === null || payload.startTime === undefined ? null : asString(payload.startTime);
         for (const staffEmail of staffEmails) {
+          if (!(await this.staffWantsEmail(tenantId, staffEmail, NotificationType.BOOKING_UPDATED))) continue;
           await this.mailService.sendBookingRescheduleNotification({
             employeeEmail: staffEmail,
             employeeName: staffEmail,
@@ -145,19 +157,23 @@ export class OutboxMailConsumer {
           reference: asString(payload.reference),
           totalPrice: asNumber(payload.totalPrice),
           amountPaid: asNumber(payload.amountPaid),
+          paidAt: asDate(envelope.occurredAt),
         });
         return;
 
-      case 'TaskAssignedEvent':
+      case 'TaskAssignedEvent': {
+        const employeeEmail = asString(payload.employeeEmail);
+        if (!(await this.staffWantsEmail(tenantId, employeeEmail, NotificationType.TASK_ASSIGNED))) return;
         await this.mailService.sendTaskAssignment({
           employeeName: asString(payload.employeeName),
-          employeeEmail: asString(payload.employeeEmail),
+          employeeEmail,
           processingType: asString(payload.processingTypeName ?? payload.processingType),
           clientName: asString(payload.clientName, 'Client'),
           eventDate: asDate(payload.eventDate),
           commission: asNumber(payload.commission),
         });
         return;
+      }
 
       default:
         this.logger.warn(`No mail dispatch mapping for ${envelope.eventType}`);

@@ -1,3 +1,4 @@
 {
-  "booking_not_found": "Booking with ID {bookingId} was not found"
+  "booking_not_found": "Booking with ID {bookingId} was not found",
+  "booking_not_confirmed": "An invoice can only be created for a confirmed or completed booking"
 }

@@ -10,6 +10,7 @@ import { PAYMENT_GATEWAY, type PaymentGateway } from '../../hr/application/payme
 import { TenantsService } from '../../tenants/application/tenants.service';
 import { FINANCE } from '../domain/constants';
 import { Payout } from '../domain/entities/payout.entity';
+import { PayoutStatus } from '../domain/enums/payout-status.enum';
 import { PayoutRepository } from './payout.repository';
 
 @Injectable()
@@ -41,28 +42,14 @@ export class PayoutConsistencyCron {
     const result = await this.distributedLockService.withLock(
       'payout:consistency-check',
       async () => {
-        const tenants = await this.tenantsService.findAll();
+        const tenants = await this.tenantsService.findAllForJobs();
         let totalStuck = 0;
 
         const tenantLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
         await Promise.allSettled(
           tenants.map((tenant) =>
             tenantLimit(async () => {
-              await TenantContextService.run(tenant.id, async () => {
-                const stuckPayouts = await this.findStuckPayouts();
-                totalStuck += stuckPayouts.length;
-
-                if (stuckPayouts.length > 0) {
-                  this.logger.warn(
-                    `Tenant ${tenant.id}: Found ${stuckPayouts.length} stuck payouts. Checking status with gateway...`,
-                  );
-
-                  const payoutLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
-                  await Promise.allSettled(
-                    stuckPayouts.map((payout) => payoutLimit(() => this.handleStuckPayout(payout))),
-                  );
-                }
-              });
+              totalStuck += await this.checkTenantStuckPayouts(tenant.id);
             }),
           ),
         );
@@ -77,6 +64,21 @@ export class PayoutConsistencyCron {
     if (!result) {
       this.logger.debug('Skipping payout consistency check: another instance is running');
     }
+  }
+
+  /** Find and handle stuck payouts for one tenant; returns count found. */
+  private async checkTenantStuckPayouts(tenantId: string): Promise<number> {
+    return TenantContextService.run(tenantId, async () => {
+      const stuckPayouts = await this.findStuckPayouts();
+      if (stuckPayouts.length > 0) {
+        this.logger.warn(
+          `Tenant ${tenantId}: Found ${stuckPayouts.length} stuck payouts. Checking status with gateway...`,
+        );
+        const payoutLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
+        await Promise.allSettled(stuckPayouts.map((payout) => payoutLimit(() => this.handleStuckPayout(payout))));
+      }
+      return stuckPayouts.length;
+    });
   }
 
   private async findStuckPayouts(): Promise<Payout[]> {
@@ -109,7 +111,25 @@ export class PayoutConsistencyCron {
     return referenceId;
   }
 
-  private logGatewayStatus(payout: Payout, status: 'COMPLETED' | 'FAILED' | 'PENDING' | 'NOT_FOUND'): void {
+  private logGatewayStatus(
+    payout: Payout,
+    status: 'COMPLETED' | 'FAILED' | 'PENDING' | 'AWAITING_TRANSFER' | 'NOT_FOUND',
+  ): void {
+    if (payout.status === PayoutStatus.AWAITING_TRANSFER) {
+      if (status === 'COMPLETED') {
+        this.logger.error(
+          `[CRITICAL] Payout ${payout.id} is COMPLETED at gateway but AWAITING_TRANSFER in DB! Confirm path may have failed mid-flight.`,
+        );
+        return;
+      }
+      if (status === 'AWAITING_TRANSFER' || status === 'PENDING') {
+        this.logger.warn(
+          `[INFO] Payout ${payout.id} still awaiting manual bank transfer (gateway=${status}). Ops confirm required.`,
+        );
+        return;
+      }
+    }
+
     if (status === 'COMPLETED') {
       this.logger.error(
         `[CRITICAL] Payout ${payout.id} is COMPLETED at gateway but PENDING in DB! Money left, ledger missing. Runbook: docs/runbooks/db-rollback.md`,

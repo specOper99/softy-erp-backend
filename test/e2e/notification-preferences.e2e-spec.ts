@@ -1,18 +1,14 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../../src/app.module';
-import { TransformInterceptor } from '../../src/common/interceptors';
-import { MailService } from '../../src/modules/mail/application/mail.service';
 import type { UpdateNotificationPreferenceDto } from '../../src/modules/notifications/api/dto/notification-preference.dto';
 import {
   NotificationFrequency,
   NotificationType,
 } from '../../src/modules/notifications/domain/enums/notification.enum';
+import { createE2eApp } from '../utils/create-e2e-app';
 import { seedTestDatabase } from '../utils/seed-data';
+import { TEST_SECRETS } from '../secrets';
 
 describe('Notification Preferences Controller (e2e)', () => {
   let app: INestApplication;
@@ -21,41 +17,13 @@ describe('Notification Preferences Controller (e2e)', () => {
   let userId: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     dataSource = app.get(DataSource);
 
     const seedData = await seedTestDatabase(dataSource);
     userId = seedData.admin.id;
-    const password = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const password = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     const tenantHost = `${seedData.tenantId}.example.com`;
 
     const loginResponse = await request(app.getHttpServer())
@@ -93,7 +61,7 @@ describe('Notification Preferences Controller (e2e)', () => {
         notificationType: NotificationType.TASK_ASSIGNED,
         emailEnabled: true,
         inAppEnabled: false,
-        frequency: NotificationFrequency.DAILY_DIGEST,
+        frequency: NotificationFrequency.NONE,
       },
     ];
 
@@ -115,7 +83,15 @@ describe('Notification Preferences Controller (e2e)', () => {
     expect(taskPref).toBeDefined();
     expect(taskPref.emailEnabled).toBe(true);
     expect(taskPref.inAppEnabled).toBe(false);
-    expect(taskPref.frequency).toBe(NotificationFrequency.DAILY_DIGEST);
+    expect(taskPref.frequency).toBe(NotificationFrequency.NONE);
+  });
+
+  it('PUT /notifications/preferences - should refuse the daily digest, which nothing sends', async () => {
+    await request(app.getHttpServer())
+      .put('/api/v1/notifications/preferences')
+      .set('Authorization', `Bearer ${jwtToken}`)
+      .send([{ notificationType: NotificationType.BOOKING_CREATED, frequency: NotificationFrequency.DAILY_DIGEST }])
+      .expect(400);
   });
 
   it('GET /notifications/preferences - should return updated preferences', async () => {

@@ -1,7 +1,7 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import type { Response } from 'express';
-import type { PaginationDto } from '../../../common/dto/pagination.dto';
+import type { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { ClientsService } from '../application/clients.service';
 import { ClientsController } from './clients.controller';
 
@@ -37,6 +37,8 @@ describe('ClientsController', () => {
             findById: jest.fn().mockResolvedValue(mockClient),
             update: jest.fn().mockResolvedValue(mockClient),
             delete: jest.fn().mockResolvedValue(undefined),
+            restore: jest.fn().mockResolvedValue(mockClient),
+            findDeleted: jest.fn().mockResolvedValue([]),
             updateTags: jest.fn().mockResolvedValue(mockClient),
             exportToCSV: jest.fn().mockResolvedValue(undefined),
           },
@@ -69,19 +71,21 @@ describe('ClientsController', () => {
 
   describe('findAll', () => {
     it('should call service.findAll with pagination', async () => {
-      const query = { page: 1, limit: 10 } as PaginationDto;
+      const query = { page: 1, limit: 10 } as CombinedPaginationDto;
 
-      const result = await controller.findAll(query, undefined);
+      const result = await controller.findAll(query, undefined, undefined);
 
       expect(service.findAll).toHaveBeenCalledWith(query, undefined);
+      expect((query as { includeDeleted?: boolean }).includeDeleted).toBe(false);
       expect(result).toEqual(mockPaginatedResponse);
     });
 
     it('should work with empty query', async () => {
-      const emptyQuery = {} as PaginationDto;
-      await controller.findAll(emptyQuery, undefined);
+      const emptyQuery = {} as CombinedPaginationDto;
+      await controller.findAll(emptyQuery, undefined, undefined);
 
       expect(service.findAll).toHaveBeenCalledWith(emptyQuery, undefined);
+      expect((emptyQuery as { includeDeleted?: boolean }).includeDeleted).toBe(false);
     });
   });
 
@@ -111,10 +115,10 @@ describe('ClientsController', () => {
   });
 
   describe('delete', () => {
-    it('should call service.delete with id', async () => {
-      await controller.remove('client-uuid');
+    it('should call service.delete with id and actor', async () => {
+      await controller.remove('client-uuid', { id: 'admin-1' } as never);
 
-      expect(service.delete).toHaveBeenCalledWith('client-uuid');
+      expect(service.delete).toHaveBeenCalledWith('client-uuid', 'admin-1');
     });
   });
 

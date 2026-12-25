@@ -1,11 +1,11 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
 import { parseISO, isValid } from 'date-fns';
 import type { Response } from 'express';
 import { DataSource, EntityManager, SelectQueryBuilder } from 'typeorm';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
 import { createPaginatedResponse, PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
@@ -14,7 +14,10 @@ import { MathUtils } from '../../../common/utils/math.utils';
 import { TenantScopedManager } from '../../../common/utils/tenant-scoped-manager';
 import { AuditService } from '../../audit/application/audit.service';
 import { BookingStatus } from '../../bookings/domain/enums/booking-status.enum';
-import { WalletService } from '../../finance/application/wallet.service';
+import { endOfDateOnlyExclusive, isDateOnly } from '../../bookings/domain/utils/booking-date-policy.util';
+import { getTenantTimeZone } from '../../bookings/domain/utils/booking-schedule.helper';
+import { startOfDayInZone } from '../../finance/domain/helpers/calendar-date.util';
+import { WALLET_PORT, type WalletPort } from '../../finance/application/ports/wallet.port';
 import { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import { CompleteTaskResponseDto, TaskFilterDto, UpdateTaskDto } from '../api/dto';
@@ -22,6 +25,7 @@ import { TaskAssignee } from '../domain/entities/task-assignee.entity';
 import { Task } from '../domain/entities/task.entity';
 import { TaskStatus } from '../domain/enums/task-status.enum';
 import { TaskCompletedEvent } from '../domain/events/task-completed.event';
+import { getCommissionHolders, getCreditedPending } from '../domain/helpers/pending-commission.helper';
 import { findTaskWithLock, isFieldStaffAssignedToTask } from '../domain/helpers/task-lock.helper';
 import { TasksExportService } from './tasks-export.service';
 
@@ -37,17 +41,17 @@ export class TasksService {
 
   constructor(
     private readonly taskRepository: TaskRepository,
-    private readonly walletService: WalletService,
+    @Inject(WALLET_PORT) private readonly walletService: WalletPort,
     private readonly auditService: AuditService,
-    dataSource: DataSource,
+    private readonly dataSource: DataSource,
     private readonly eventBus: EventBus,
     private readonly tasksExportService: TasksExportService,
     _taskAssigneeRepository: TaskAssigneeRepository,
   ) {
-    this.tenantTx = new TenantScopedManager(dataSource);
+    this.tenantTx = new TenantScopedManager(dataSource, eventBus);
   }
 
-  async findAll(query: PaginationDto = new PaginationDto()): Promise<Task[]> {
+  async findAll(query: CombinedPaginationDto = new CombinedPaginationDto()): Promise<Task[]> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const qb = this.createTaskBaseQuery(tenantId);
 
@@ -61,7 +65,7 @@ export class TasksService {
     const qb = this.createTaskBaseQuery(tenantId);
 
     // Apply filters
-    this.applyTaskFilters(qb, filter);
+    this.applyTaskFilters(qb, filter, await this.getFilterTimeZone(filter, tenantId));
 
     // Get total count
     const total = await qb.getCount();
@@ -81,22 +85,34 @@ export class TasksService {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const qb = this.createTaskBaseQuery(tenantId);
 
+    const timeZone = await this.getFilterTimeZone(filter, tenantId);
+
     // Apply cursor pagination with filters
     return CursorPaginationHelper.paginate(qb, {
       cursor: filter.cursor,
       limit: filter.limit,
       alias: 'task',
-      filters: (qb) => this.applyTaskFilters(qb, filter),
+      filters: (qb) => this.applyTaskFilters(qb, filter, timeZone),
     });
   }
 
-  private applyTaskFilters(qb: SelectQueryBuilder<Task>, filter: TaskFilterDto): void {
+  /** Only bare dates depend on the tenant's timezone. */
+  private async getFilterTimeZone(filter: TaskFilterDto, tenantId: string): Promise<string> {
+    const hasDateOnly = [filter.dueDateStart, filter.dueDateEnd].some((value) => !!value && isDateOnly(value));
+    return hasDateOnly ? getTenantTimeZone(this.dataSource.manager, tenantId) : 'UTC';
+  }
+
+  private applyTaskFilters(qb: SelectQueryBuilder<Task>, filter: TaskFilterDto, timeZone: string): void {
     if (filter.status) {
       qb.andWhere('task.status = :status', { status: filter.status });
     }
 
     if (filter.assignedUserId) {
       qb.andWhere('task.assignedUserId = :assignedUserId', { assignedUserId: filter.assignedUserId });
+    }
+
+    if (filter.unassigned !== undefined) {
+      qb.andWhere(filter.unassigned ? 'task.assignedUserId IS NULL' : 'task.assignedUserId IS NOT NULL');
     }
 
     if (filter.bookingId) {
@@ -107,21 +123,34 @@ export class TasksService {
       qb.andWhere('task.processingTypeId = :processingTypeId', { processingTypeId: filter.processingTypeId });
     }
 
-    if (filter.dueDateStart && filter.dueDateEnd) {
-      const start = this.parseFilterDate(filter.dueDateStart);
-      const end = this.parseFilterDate(filter.dueDateEnd);
-      qb.andWhere('task.dueDate BETWEEN :start AND :end', {
-        start,
-        end,
-      });
-    } else if (filter.dueDateStart) {
-      qb.andWhere('task.dueDate >= :start', { start: this.parseFilterDate(filter.dueDateStart) });
-    } else if (filter.dueDateEnd) {
-      qb.andWhere('task.dueDate <= :end', { end: this.parseFilterDate(filter.dueDateEnd) });
+    if (filter.dueDateStart) {
+      qb.andWhere('task.dueDate >= :start', { start: this.parseFilterDate(filter.dueDateStart, timeZone) });
+    }
+
+    if (filter.dueDateEnd) {
+      const end = this.parseFilterDate(filter.dueDateEnd, timeZone);
+      if (isDateOnly(filter.dueDateEnd)) {
+        // A bare end date includes that whole day.
+        qb.andWhere('task.dueDate < :end', { end: endOfDateOnlyExclusive(filter.dueDateEnd, timeZone) });
+      } else {
+        qb.andWhere('task.dueDate <= :end', { end });
+      }
     }
 
     if (filter.search) {
-      applyIlikeSearch(qb, ['task.notes', 'processingType.name'], filter.search);
+      applyIlikeSearch(qb, ['task.notes', 'processingType.name', 'client.name'], filter.search, {
+        related: [
+          // On single lines: TypeORM does not map `task.tenantId` to its column before a line break.
+          (match) =>
+            [
+              'EXISTS (SELECT 1 FROM users su',
+              'LEFT JOIN profiles sp ON sp.user_id = su.id AND sp.tenant_id = su.tenant_id AND sp.deleted_at IS NULL',
+              'WHERE su.tenant_id = task.tenantId AND (su.id = task.assignedUserId OR su.id IN',
+              '(SELECT sa.user_id FROM task_assignees sa WHERE sa.task_id = task.id AND sa.tenant_id = task.tenantId))',
+              `AND ${match(['su.email', "CONCAT_WS(' ', sp.first_name, sp.last_name)"])})`,
+            ].join(' '),
+        ],
+      });
     }
   }
 
@@ -227,10 +256,6 @@ export class TasksService {
       }
     }
 
-    if (dto.dueDate) {
-      task.dueDate = new Date(dto.dueDate);
-    }
-
     if (dto.assignedUserId !== undefined && dto.assignedUserId !== task.assignedUserId) {
       throw new BadRequestException('tasks.reassignment_use_assign');
     }
@@ -239,27 +264,36 @@ export class TasksService {
     if ('status' in dto) {
       throw new BadRequestException('tasks.status_use_endpoints');
     }
-    if (dto.dueDate !== undefined) task.dueDate = new Date(dto.dueDate);
-    if (dto.notes !== undefined) task.notes = dto.notes;
-    if (dto.parentId !== undefined) task.parentId = dto.parentId;
 
-    return this.taskRepository.save(task);
+    // Write only these columns: saving the whole entity could undo a status or assignee changed meanwhile.
+    const changes: Partial<Pick<Task, 'dueDate' | 'notes' | 'parentId'>> = {};
+    if (dto.dueDate !== undefined) changes.dueDate = dto.dueDate ? new Date(dto.dueDate) : null;
+    if (dto.notes !== undefined) changes.notes = dto.notes;
+    if (dto.parentId !== undefined) changes.parentId = dto.parentId;
+
+    if (Object.keys(changes).length > 0) {
+      await this.taskRepository.update({ id }, changes);
+    }
+    return this.findOne(id);
   }
 
   async startTask(id: string, user: User): Promise<Task> {
+    const tenantId = TenantContextService.getTenantIdOrThrow();
     const task = await this.findOne(id, user);
 
     this.assertCanUpdateTaskStatus(user, task);
 
-    if (task.status !== TaskStatus.PENDING) {
-      throw new BadRequestException({
-        code: 'tasks.cannot_start_status',
-        args: { status: task.status },
-      });
-    }
-
+    await this.tenantTx.run(async (manager) => {
+      const lockedTask = await findTaskWithLock(manager, id, tenantId, []);
+      if (lockedTask.status !== TaskStatus.PENDING) {
+        throw new BadRequestException({
+          code: 'tasks.cannot_start_status',
+          args: { status: lockedTask.status },
+        });
+      }
+      await manager.update(Task, { id, tenantId }, { status: TaskStatus.IN_PROGRESS });
+    });
     task.status = TaskStatus.IN_PROGRESS;
-    const savedTask = await this.taskRepository.save(task);
 
     await this.auditService.log({
       action: 'STATUS_CHANGE',
@@ -269,7 +303,7 @@ export class TasksService {
       newValues: { status: TaskStatus.IN_PROGRESS },
     });
 
-    return savedTask;
+    return task;
   }
 
   /**
@@ -278,7 +312,7 @@ export class TasksService {
    * 1. Acquire pessimistic lock on task
    * 2. Update task status to COMPLETED
    * 3. Set completed_at timestamp
-   * 4. Move commission_snapshot to EmployeeWallet.payable_balance
+   * 4. Move each assignee's commission from pending to payable, exactly once
    * 5. Rollback all on failure
    */
   async completeTask(id: string, user: User): Promise<CompleteTaskResponseDto> {
@@ -319,34 +353,12 @@ export class TasksService {
       task.completedAt = new Date();
       await manager.save(task);
 
-      // Step 3: Move commission to payable balance (NaN-safe)
-      let commissionAmount = 0;
-      let walletUpdated = false;
-
-      if (taskAssignees.length > 0) {
-        for (const assignee of taskAssignees) {
-          const assigneeCommission = MathUtils.round(Number(assignee.commissionSnapshot) || 0);
-          if (assigneeCommission <= 0) {
-            continue;
-          }
-
-          await this.walletService.moveToPayable(manager, assignee.userId, assigneeCommission);
-          commissionAmount = MathUtils.add(commissionAmount, assigneeCommission);
-          walletUpdated = true;
-        }
-      } else {
-        if (!task.assignedUserId) {
-          throw new BadRequestException('tasks.complete_no_assignee');
-        }
-
-        const legacyCommissionAmount = MathUtils.round(Number(task.commissionSnapshot) || 0);
-        if (legacyCommissionAmount > 0) {
-          // Legacy path: commission was never added to pendingBalance, so add directly to payable
-          await this.walletService.addToPayableBalance(manager, task.assignedUserId, legacyCommissionAmount);
-          commissionAmount = legacyCommissionAmount;
-          walletUpdated = true;
-        }
+      // Step 3: Move commission to payable balance
+      if (taskAssignees.length === 0 && !task.assignedUserId) {
+        throw new BadRequestException('tasks.complete_no_assignee');
       }
+      const commissionAmount = await this.payCommission(manager, task, taskAssignees, tenantId);
+      const walletUpdated = commissionAmount > 0;
 
       // Step 4: Audit Log
       await this.auditService.log({
@@ -382,6 +394,42 @@ export class TasksService {
       commissionAccrued: result.commissionAmount,
       walletUpdated: result.walletUpdated,
     };
+  }
+
+  /**
+   * Moves commission from pending to payable for everyone who holds it and returns the total.
+   * The part that was never credited as pending (tasks assigned before it was tracked) goes to payable directly.
+   */
+  private async payCommission(
+    manager: EntityManager,
+    task: Task,
+    taskAssignees: TaskAssignee[],
+    tenantId: string,
+  ): Promise<number> {
+    const holders = getCommissionHolders(task, taskAssignees).filter((holder) => holder.amount > 0);
+    const credited = await getCreditedPending(
+      manager,
+      tenantId,
+      new Map(holders.map((holder) => [holder.userId, holder.amount])),
+      [task.id],
+    );
+
+    let total = 0;
+    for (const holder of holders) {
+      const pending = credited.get(holder.userId) ?? 0;
+      // Next to task_assignees rows, `assigned_user_id` alone only earns what it was really credited.
+      const owed = holder.isLegacy && taskAssignees.length > 0 ? pending : holder.amount;
+      const uncredited = MathUtils.subtract(owed, pending);
+
+      if (pending > 0) {
+        await this.walletService.moveToPayable(manager, holder.userId, pending);
+      }
+      if (uncredited > 0) {
+        await this.walletService.addToPayableBalance(manager, holder.userId, uncredited);
+      }
+      total = MathUtils.add(total, owed);
+    }
+    return total;
   }
 
   private assertCanUpdateTaskStatus(user: User, task: Task): void {
@@ -463,11 +511,11 @@ export class TasksService {
     );
   }
 
-  private parseFilterDate(value: string): Date {
+  private parseFilterDate(value: string, timeZone: string): Date {
     const date = parseISO(value);
     if (!isValid(date)) {
       throw new BadRequestException('tasks.invalid_due_date_filter');
     }
-    return date;
+    return isDateOnly(value) ? startOfDayInZone(value, timeZone) : date;
   }
 }

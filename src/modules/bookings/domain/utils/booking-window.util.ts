@@ -4,6 +4,7 @@
  */
 
 import { addMinutes } from 'date-fns';
+import { calendarDateInZone, startOfDayInZone } from '../../../finance/domain/helpers/calendar-date.util';
 
 export interface BookingWindow {
   start: Date;
@@ -22,8 +23,8 @@ function parseTimeString(time: string): { hours: number; minutes: number } {
     throw new Error(`Invalid time format: ${time}. Expected HH:mm format.`);
   }
 
-  const hours = parseInt(hoursStr, 10);
-  const minutes = parseInt(minutesStr, 10);
+  const hours = Number.parseInt(hoursStr, 10);
+  const minutes = Number.parseInt(minutesStr, 10);
 
   if (isNaN(hours) || isNaN(minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
     throw new Error(`Invalid time format: ${time}. Expected HH:mm format.`);
@@ -49,16 +50,43 @@ export function parseStartDateTime(eventDate: Date, startTime: string): Date {
   return result;
 }
 
+/** The instant at which the clock in `timeZone` shows `startTime` on the calendar day `eventDate` falls on there. */
+function startInZone(eventDate: Date, startTime: string, timeZone: string): Date {
+  const { hours, minutes } = parseTimeString(startTime);
+  const wantedMinutes = hours * 60 + minutes;
+  const start = addMinutes(startOfDayInZone(calendarDateInZone(eventDate, timeZone), timeZone), wantedMinutes);
+
+  // Off by the size of the shift when the clocks changed between midnight and startTime.
+  const [shownHours = 0, shownMinutes = 0] = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
+    .format(start)
+    .split(':')
+    .map(Number);
+  const drift = wantedMinutes - (shownHours * 60 + shownMinutes);
+  return addMinutes(start, ((drift + 2160) % 1440) - 720);
+}
+
 /**
  * Compute the booking window (start and end Date objects) from booking data.
  *
  * @param eventDate - The date of the event
  * @param startTime - Start time in HH:mm format (e.g., "14:30")
  * @param durationMinutes - Duration of the booking in minutes
+ * @param timeZone - The tenant's timezone. The event's day and start time are read in it; without it the
+ *   server's own timezone is used.
  * @returns Object with start and end Date objects
  */
-export function computeBookingWindow(eventDate: Date, startTime: string, durationMinutes: number): BookingWindow {
-  const start = parseStartDateTime(eventDate, startTime);
+export function computeBookingWindow(
+  eventDate: Date,
+  startTime: string,
+  durationMinutes: number,
+  timeZone?: string,
+): BookingWindow {
+  const start = timeZone ? startInZone(eventDate, startTime, timeZone) : parseStartDateTime(eventDate, startTime);
   const end = addMinutes(start, durationMinutes);
 
   return { start, end };

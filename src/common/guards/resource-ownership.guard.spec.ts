@@ -56,7 +56,10 @@ describe('ResourceOwnershipGuard', () => {
           getRequest: () => ({ user, params: { id: 'invoice-1' } }),
         }) as unknown as ReturnType<ReturnType<typeof guard.canActivate> extends Promise<infer _> ? never : never>,
       getHandler: () => ({}),
-      getClass: () => class TestClass {},
+      getClass: () =>
+        class TestClass {
+          readonly __mockLabel = 'ResourceOwnershipGuardTestClass';
+        },
       getArgs: () => [],
       getArgByIndex: () => undefined,
       switchToRpc: () => ({}) as never,

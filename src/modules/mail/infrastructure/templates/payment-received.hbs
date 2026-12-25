@@ -25,18 +25,18 @@
                 {{/if}}
                 <p><strong>Date:</strong> {{paymentDate}}</p>
                 <hr style="border: 0; border-top: 1px solid #e5e7eb; margin: 15px 0;">
-                <p style="font-size: 18px; font-weight: bold; color: #16a34a;">Amount Paid: ${{amount}}</p>
+                <p style="font-size: 18px; font-weight: bold; color: #16a34a;">Amount Paid: {{amount}}</p>
                 <div style="background-color: #f3f4f6; padding: 10px; border-radius: 6px; margin-top: 10px;">
-                    <p style="margin: 5px 0;">Total: ${{totalPrice}}</p>
-                    <p style="margin: 5px 0;">Previously Paid: ${{previouslyPaid}}</p>
-                    <p style="margin: 5px 0; font-weight: bold;">Remaining Balance: ${{remainingBalance}}</p>
+                    <p style="margin: 5px 0;">Total: {{totalPrice}}</p>
+                    <p style="margin: 5px 0;">Previously Paid: {{previouslyPaid}}</p>
+                    <p style="margin: 5px 0; font-weight: bold;">Remaining Balance: {{remainingBalance}}</p>
                 </div>
             </div>
 
             {{#if isFullyPaid}}
             <p style="color: #16a34a; font-weight: bold;">✓ Your booking is now fully paid!</p>
             {{else}}
-            <p>Please note that a balance of ${{remainingBalance}} remains on your booking.</p>
+            <p>Please note that a balance of {{remainingBalance}} remains on your booking.</p>
             {{/if}}
 
             <p>If you have any questions, please don't hesitate to contact us.</p>

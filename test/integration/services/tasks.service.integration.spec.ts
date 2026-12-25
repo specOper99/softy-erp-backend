@@ -2,14 +2,14 @@ import { ForbiddenException } from '@nestjs/common';
 import type { EventBus } from '@nestjs/cqrs';
 import { randomUUID } from 'node:crypto';
 import type { Repository } from 'typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { TenantContextService } from '../../../src/common/services/tenant-context.service';
 import type { AuditService } from '../../../src/modules/audit/application/audit.service';
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
-import { ProcessingType } from '../../../src/modules/catalog/domain/entities/task-type.entity';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
 import type { WalletService } from '../../../src/modules/finance/application/wallet.service';
 import { TaskAssignee } from '../../../src/modules/tasks/domain/entities/task-assignee.entity';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
@@ -18,14 +18,17 @@ import { TaskStatus } from '../../../src/modules/tasks/domain/enums/task-status.
 import { TaskAssigneeRepository } from '../../../src/modules/tasks/infrastructure/task-assignee.repository';
 import { TaskRepository } from '../../../src/modules/tasks/infrastructure/task.repository';
 import type { TasksExportService } from '../../../src/modules/tasks/application/tasks-export.service';
+import { TaskAssigneeService } from '../../../src/modules/tasks/application/task-assignee.service';
 import { TasksService } from '../../../src/modules/tasks/application/tasks.service';
-import { Tenant } from '../../../src/modules/tenants/entities/tenant.entity';
+import { Tenant } from '../../../src/modules/tenants/domain/entities/tenant.entity';
 import { User } from '../../../src/modules/users/domain/entities/user.entity';
 import { Role } from '../../../src/modules/users/domain/enums/role.enum';
+import { createTestDataSource } from '../../utils/create-test-datasource';
 
 describe('TasksService Integration Tests', () => {
   let dataSource: DataSource;
   let tasksService: TasksService;
+  let taskAssigneeService: TaskAssigneeService;
 
   let tenantRepository: Repository<Tenant>;
   let userRepository: Repository<User>;
@@ -65,6 +68,7 @@ describe('TasksService Integration Tests', () => {
       status: BookingStatus.CONFIRMED,
       totalPrice: 2000,
       subTotal: 2000,
+      discountAmount: 0,
       taxRate: 0,
       taxAmount: 0,
       depositPercentage: 0,
@@ -75,6 +79,7 @@ describe('TasksService Integration Tests', () => {
     });
 
     const processingType = await processingTypeRepository.save({
+      packageId: servicePackage.id,
       name: `${label} ProcessingType`,
       description: `${label} processing type`,
       defaultCommissionAmount: 0,
@@ -106,14 +111,7 @@ describe('TasksService Integration Tests', () => {
   };
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      ...dbConfig,
-      type: 'postgres',
-      entities: ['src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     tenantRepository = dataSource.getRepository(Tenant);
     userRepository = dataSource.getRepository(User);
@@ -140,6 +138,14 @@ describe('TasksService Integration Tests', () => {
         exportToCSV: jest.fn(),
       } as unknown as TasksExportService,
       new TaskAssigneeRepository(taskAssigneeRepository),
+    );
+    taskAssigneeService = new TaskAssigneeService(
+      new TaskRepository(taskRepository),
+      new TaskAssigneeRepository(taskAssigneeRepository),
+      {} as never,
+      {} as never,
+      {} as never,
+      dataSource,
     );
   });
 
@@ -277,7 +283,10 @@ describe('TasksService Integration Tests', () => {
     });
 
     await expect(
-      TenantContextService.run(tenant1, () => (tasksService as any).listTaskAssignees(task.id, fieldStaff)),
+      TenantContextService.run(tenant1, () => taskAssigneeService.listTaskAssignees(task.id, fieldStaff)),
     ).rejects.toThrow(ForbiddenException);
+    await expect(
+      TenantContextService.run(tenant1, () => taskAssigneeService.listTaskAssignees(task.id, leadUser)),
+    ).resolves.toHaveLength(1);
   });
 });

@@ -1,7 +1,1 @@
-// Enums for task status
-export enum TaskStatus {
-  PENDING = 'PENDING',
-  IN_PROGRESS = 'IN_PROGRESS',
-  COMPLETED = 'COMPLETED',
-  CANCELLED = 'CANCELLED',
-}
+export { TaskStatus } from '@softy/domain-types';

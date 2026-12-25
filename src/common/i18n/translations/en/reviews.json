@@ -1,0 +1,6 @@
+{
+  "not_found": "Review not found",
+  "duplicate_for_booking": "A review already exists for this client and booking",
+  "cannot_reopen": "Cannot reopen a moderated review to PENDING",
+  "booking_not_completed": "Only completed bookings can be reviewed"
+}

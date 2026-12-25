@@ -17,5 +17,7 @@
   "invalid_date_format": "La date doit être au format YYYY-MM-DD",
   "invalid_time_format": "L'heure doit être au format HH:mm",
   "availability_slot_overlap": "Ce créneau de disponibilité chevauche un créneau existant",
-  "availability_slot_start_must_be_before_end": "L'heure de début doit être antérieure à l'heure de fin"
+  "availability_slot_start_must_be_before_end": "L'heure de début doit être antérieure à l'heure de fin",
+  "payout_gateway_disabled": "La paie n'a pas été lancée car le versement des salaires est désactivé sur ce serveur. Demandez à votre administrateur d'activer un mode de versement, puis relancez la paie",
+  "profile_restore_conflict": "Cet employé a déjà un profil actif : le profil supprimé ne peut pas être restauré"
 }

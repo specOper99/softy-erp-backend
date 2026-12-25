@@ -1,3 +1,4 @@
 {
-  "booking_not_found": "الحجز ذو المعرف {bookingId} غير موجود"
+  "booking_not_found": "الحجز ذو المعرف {bookingId} غير موجود",
+  "booking_not_confirmed": "لا يمكن إنشاء فاتورة إلا لحجز مؤكد أو مكتمل"
 }

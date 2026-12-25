@@ -41,7 +41,8 @@ function toPosixPath(filePath: string): string {
 }
 
 function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Character-class escape for regex metacharacters — String.raw unsafe inside [].
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // NOSONAR S7780
 }
 
 function getAllFiles(dirPath: string, files: string[] = []): string[] {
@@ -90,6 +91,18 @@ function getLineNumberForIndex(content: string, index: number): number {
   return line;
 }
 
+function bindImportSpecifier(bindings: Map<string, ImportBinding>, trimmed: string, sourceFile: string): void {
+  const aliasMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+  if (aliasMatch?.[1] && aliasMatch[2]) {
+    bindings.set(aliasMatch[2], { importedName: aliasMatch[1], sourceFile });
+    return;
+  }
+
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(trimmed)) {
+    bindings.set(trimmed, { importedName: trimmed, sourceFile });
+  }
+}
+
 function parseNamedImports(content: string, absoluteFilePath: string): Map<string, ImportBinding> {
   const bindings = new Map<string, ImportBinding>();
   const importRegex = /import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g;
@@ -98,7 +111,7 @@ function parseNamedImports(content: string, absoluteFilePath: string): Map<strin
     const rawBindings = match[1];
     const source = match[2];
 
-    if (!rawBindings || !source || !source.startsWith('.')) {
+    if (!rawBindings || !source?.startsWith('.')) {
       continue;
     }
 
@@ -109,22 +122,8 @@ function parseNamedImports(content: string, absoluteFilePath: string): Map<strin
 
     for (const rawBinding of rawBindings.split(',')) {
       const trimmed = rawBinding.trim();
-      if (!trimmed) {
-        continue;
-      }
-
-      const aliasMatch = trimmed.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
-      if (aliasMatch) {
-        const importedName = aliasMatch[1];
-        const localName = aliasMatch[2];
-        if (importedName && localName) {
-          bindings.set(localName, { importedName, sourceFile });
-        }
-        continue;
-      }
-
-      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(trimmed)) {
-        bindings.set(trimmed, { importedName: trimmed, sourceFile });
+      if (trimmed) {
+        bindImportSpecifier(bindings, trimmed, sourceFile);
       }
     }
   }
@@ -145,18 +144,7 @@ function resolveImportPath(fromFile: string, importPath: string): string | null 
   return null;
 }
 
-function findClassBody(content: string, className: string): string | null {
-  const classStartRegex = new RegExp(`(?:export\\s+)?class\\s+${escapeRegex(className)}\\b`);
-  const classStartMatch = classStartRegex.exec(content);
-  if (!classStartMatch || classStartMatch.index === undefined) {
-    return null;
-  }
-
-  const openBraceIndex = content.indexOf('{', classStartMatch.index);
-  if (openBraceIndex === -1) {
-    return null;
-  }
-
+function sliceBalancedBraceBody(content: string, openBraceIndex: number): string | null {
   let depth = 0;
   for (let i = openBraceIndex; i < content.length; i += 1) {
     const char = content[i];
@@ -171,12 +159,27 @@ function findClassBody(content: string, className: string): string | null {
       }
     }
   }
-
   return null;
 }
 
+function findClassBody(content: string, className: string): string | null {
+  const classStartRegex = new RegExp(String.raw`(?:export\s+)?class\s+` + escapeRegex(className) + String.raw`\b`);
+  const classStartMatch = classStartRegex.exec(content);
+  if (classStartMatch?.index === undefined) {
+    return null;
+  }
+
+  const openBraceIndex = content.indexOf('{', classStartMatch.index);
+  if (openBraceIndex === -1) {
+    return null;
+  }
+
+  return sliceBalancedBraceBody(content, openBraceIndex);
+}
+
 function classBodyContainsTenantId(classBody: string): boolean {
-  return /\btenantId\b\s*[!?]?\s*:/.test(classBody);
+  // Linear scan — avoid `\s*[!?]?\s*` which Sonar S8786 flags for backtracking.
+  return /\btenantId[!?]?\s*:/.test(classBody);
 }
 
 function bodyTypeContainsTenantId(
@@ -222,13 +225,61 @@ function isCommentLine(line: string): boolean {
   return trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('*/');
 }
 
-function scanControllerFile(filePath: string, relativePath: string, cache: TypeScanCache): Violation[] {
-  const content = fs.readFileSync(filePath, 'utf-8');
-  const lines = content.split('\n');
-  const importBindings = parseNamedImports(content, filePath);
-  const violations: Violation[] = [];
-  const bodyParams: BodyParam[] = [];
+interface BodyDeclScanContext {
+  relativePath: string;
+  line: number;
+  lineContent: string;
+  decoratorArg: string;
+  paramName: string;
+  typeName: string;
+  filePath: string;
+  content: string;
+  importBindings: Map<string, ImportBinding>;
+  cache: TypeScanCache;
+}
 
+function pushBodyDeclViolations(violations: Violation[], ctx: BodyDeclScanContext): void {
+  if (/['"`]tenantId['"`]/.test(ctx.decoratorArg)) {
+    violations.push({
+      file: ctx.relativePath,
+      line: ctx.line,
+      rule: 'BODY_DECORATOR_TENANT_ID',
+      message: 'Platform controller reads tenantId directly from @Body(...).',
+      content: ctx.lineContent,
+    });
+  }
+
+  if (ctx.paramName === 'tenantId') {
+    violations.push({
+      file: ctx.relativePath,
+      line: ctx.line,
+      rule: 'BODY_PARAM_NAMED_TENANT_ID',
+      message: 'Platform controller accepts tenantId as a @Body() parameter.',
+      content: ctx.lineContent,
+    });
+  }
+
+  if (bodyTypeContainsTenantId(ctx.typeName, ctx.filePath, ctx.content, ctx.importBindings, ctx.cache)) {
+    violations.push({
+      file: ctx.relativePath,
+      line: ctx.line,
+      rule: 'BODY_DTO_CONTAINS_TENANT_ID',
+      message: `@Body() DTO type ${ctx.typeName} contains tenantId.`,
+      content: ctx.lineContent,
+    });
+  }
+}
+
+function collectBodyParamDeclViolations(
+  content: string,
+  lines: string[],
+  relativePath: string,
+  filePath: string,
+  importBindings: Map<string, ImportBinding>,
+  cache: TypeScanCache,
+  bodyParams: BodyParam[],
+): Violation[] {
+  const violations: Violation[] = [];
   const bodyParamRegex =
     /@Body\s*\(([^)]*)\)\s*(?:public|private|protected|readonly\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)/g;
 
@@ -246,83 +297,98 @@ function scanControllerFile(filePath: string, relativePath: string, cache: TypeS
     const lineContent = lines[line - 1]?.trim() ?? `${paramName}: ${typeName}`;
 
     bodyParams.push({ name: paramName, typeName, line });
-
-    if (/['"`]tenantId['"`]/.test(decoratorArg)) {
-      violations.push({
-        file: relativePath,
-        line,
-        rule: 'BODY_DECORATOR_TENANT_ID',
-        message: 'Platform controller reads tenantId directly from @Body(...).',
-        content: lineContent,
-      });
-    }
-
-    if (paramName === 'tenantId') {
-      violations.push({
-        file: relativePath,
-        line,
-        rule: 'BODY_PARAM_NAMED_TENANT_ID',
-        message: 'Platform controller accepts tenantId as a @Body() parameter.',
-        content: lineContent,
-      });
-    }
-
-    if (bodyTypeContainsTenantId(typeName, filePath, content, importBindings, cache)) {
-      violations.push({
-        file: relativePath,
-        line,
-        rule: 'BODY_DTO_CONTAINS_TENANT_ID',
-        message: `@Body() DTO type ${typeName} contains tenantId.`,
-        content: lineContent,
-      });
-    }
-  }
-
-  for (const bodyParam of bodyParams) {
-    const escapedName = escapeRegex(bodyParam.name);
-    const dotAccessRegex = new RegExp(`\\b${escapedName}\\s*\\??\\.\\s*tenantId\\b`, 'g');
-    const destructureRegex = new RegExp(`\\{[^}]*\\btenantId\\b[^}]*\\}\\s*=\\s*${escapedName}\\b`, 'g');
-
-    for (const match of content.matchAll(dotAccessRegex)) {
-      const index = match.index;
-      if (index === undefined) {
-        continue;
-      }
-      const line = getLineNumberForIndex(content, index);
-      const lineContent = lines[line - 1]?.trim() ?? '';
-      if (isCommentLine(lineContent)) {
-        continue;
-      }
-      violations.push({
-        file: relativePath,
-        line,
-        rule: 'BODY_PARAM_READS_TENANT_ID',
-        message: `Platform controller reads tenantId from @Body() parameter ${bodyParam.name}.`,
-        content: lineContent,
-      });
-    }
-
-    for (const match of content.matchAll(destructureRegex)) {
-      const index = match.index;
-      if (index === undefined) {
-        continue;
-      }
-      const line = getLineNumberForIndex(content, index);
-      const lineContent = lines[line - 1]?.trim() ?? '';
-      if (isCommentLine(lineContent)) {
-        continue;
-      }
-      violations.push({
-        file: relativePath,
-        line,
-        rule: 'BODY_PARAM_READS_TENANT_ID',
-        message: `Platform controller destructures tenantId from @Body() parameter ${bodyParam.name}.`,
-        content: lineContent,
-      });
-    }
+    pushBodyDeclViolations(violations, {
+      relativePath,
+      line,
+      lineContent,
+      decoratorArg,
+      paramName,
+      typeName,
+      filePath,
+      content,
+      importBindings,
+      cache,
+    });
   }
 
   return violations;
+}
+
+function pushRegexReadViolations(
+  violations: Violation[],
+  content: string,
+  lines: string[],
+  relativePath: string,
+  regex: RegExp,
+  message: string,
+): void {
+  for (const match of content.matchAll(regex)) {
+    const index = match.index;
+    if (index === undefined) {
+      continue;
+    }
+    const line = getLineNumberForIndex(content, index);
+    const lineContent = lines[line - 1]?.trim() ?? '';
+    if (isCommentLine(lineContent)) {
+      continue;
+    }
+    violations.push({
+      file: relativePath,
+      line,
+      rule: 'BODY_PARAM_READS_TENANT_ID',
+      message,
+      content: lineContent,
+    });
+  }
+}
+
+function collectBodyParamReadViolations(
+  content: string,
+  lines: string[],
+  relativePath: string,
+  bodyParams: BodyParam[],
+): Violation[] {
+  const violations: Violation[] = [];
+
+  for (const bodyParam of bodyParams) {
+    const escapedName = escapeRegex(bodyParam.name);
+    const dotAccessRegex = new RegExp(String.raw`\b` + escapedName + String.raw`\s*\??\.\s*tenantId\b`, 'g');
+    const destructureRegex = new RegExp(
+      String.raw`\{[^}]*\btenantId\b[^}]*\}\s*=\s*` + escapedName + String.raw`\b`,
+      'g',
+    );
+
+    pushRegexReadViolations(
+      violations,
+      content,
+      lines,
+      relativePath,
+      dotAccessRegex,
+      `Platform controller reads tenantId from @Body() parameter ${bodyParam.name}.`,
+    );
+    pushRegexReadViolations(
+      violations,
+      content,
+      lines,
+      relativePath,
+      destructureRegex,
+      `Platform controller destructures tenantId from @Body() parameter ${bodyParam.name}.`,
+    );
+  }
+
+  return violations;
+}
+
+function scanControllerFile(filePath: string, relativePath: string, cache: TypeScanCache): Violation[] {
+  const content = fs.readFileSync(filePath, 'utf-8');
+  const lines = content.split('\n');
+  const importBindings = parseNamedImports(content, filePath);
+  const bodyParams: BodyParam[] = [];
+
+  return [
+    ...collectBodyParamDeclViolations(content, lines, relativePath, filePath, importBindings, cache, bodyParams),
+    ...collectBodyParamReadViolations(content, lines, relativePath, bodyParams),
+  ];
 }
 
 function dedupeViolations(violations: Violation[]): Violation[] {
@@ -355,19 +421,38 @@ function sortViolations(violations: Violation[]): Violation[] {
 
 function buildReport(violations: Violation[], scannedControllerCount: number): string {
   const lines: string[] = [];
-  lines.push('Platform Tenant Body Contract Report');
-  lines.push('====================================');
-  lines.push(`Scanned platform controller files: ${scannedControllerCount}`);
-  lines.push(`Violations: ${violations.length}`);
-  lines.push('');
+  lines.push(
+    'Platform Tenant Body Contract Report',
+    '====================================',
+    `Scanned platform controller files: ${scannedControllerCount}`,
+    `Violations: ${violations.length}`,
+    '',
+  );
 
   for (const violation of violations) {
-    lines.push(`- ${violation.file}:${violation.line} [${violation.rule}]`);
-    lines.push(`  ${violation.message}`);
-    lines.push(`  ${violation.content}`);
+    lines.push(
+      `- ${violation.file}:${violation.line} [${violation.rule}]`,
+      `  ${violation.message}`,
+      `  ${violation.content}`,
+    );
   }
 
   return `${lines.join('\n')}\n`;
+}
+
+function initialAdminOptionalViolation(
+  relativePath: string,
+  line: number,
+  message: string,
+  content: string,
+): Violation {
+  return {
+    file: relativePath,
+    line,
+    rule: 'CREATE_TENANT_INITIAL_ADMIN_OPTIONAL',
+    message,
+    content,
+  };
 }
 
 function scanCreateTenantDtoInitialAdmin(): Violation[] {
@@ -381,46 +466,42 @@ function scanCreateTenantDtoInitialAdmin(): Violation[] {
   const classBody = findClassBody(content, 'CreateTenantDto');
   if (!classBody) {
     return [
-      {
-        file: relativePath,
-        line: 1,
-        rule: 'CREATE_TENANT_INITIAL_ADMIN_OPTIONAL',
-        message: 'CreateTenantDto class not found.',
-        content: 'export class CreateTenantDto',
-      },
+      initialAdminOptionalViolation(
+        relativePath,
+        1,
+        'CreateTenantDto class not found.',
+        'export class CreateTenantDto',
+      ),
     ];
   }
 
-  const initialAdminMatch = classBody.match(
-    /((?:@[A-Za-z]+\([^)]*\)\s*)*)@ValidateNested\(\)\s*@Type\(\(\)\s*=>\s*InitialAdminDto\)\s*initialAdmin:\s*InitialAdminDto;/,
-  );
+  const initialAdminPattern =
+    /((?:@[A-Za-z]+\([^)]*\)\s*)*)@ValidateNested\(\)\s*@Type\(\(\)\s*=>\s*InitialAdminDto\)\s*initialAdmin:\s*InitialAdminDto;/;
+  const initialAdminMatch = initialAdminPattern.exec(classBody);
   if (!initialAdminMatch) {
     return [
-      {
-        file: relativePath,
-        line: getLineNumberForIndex(content, content.indexOf('export class CreateTenantDto')),
-        rule: 'CREATE_TENANT_INITIAL_ADMIN_OPTIONAL',
-        message: 'CreateTenantDto.initialAdmin field definition not found.',
-        content: 'initialAdmin: InitialAdminDto',
-      },
+      initialAdminOptionalViolation(
+        relativePath,
+        getLineNumberForIndex(content, content.indexOf('export class CreateTenantDto')),
+        'CreateTenantDto.initialAdmin field definition not found.',
+        'initialAdmin: InitialAdminDto',
+      ),
     ];
   }
 
   const decoratorBlock = initialAdminMatch[1] ?? '';
-  if (/@IsOptional\s*\(\s*\)/.test(decoratorBlock)) {
-    const index = content.indexOf('initialAdmin: InitialAdminDto');
-    return [
-      {
-        file: relativePath,
-        line: getLineNumberForIndex(content, index),
-        rule: 'CREATE_TENANT_INITIAL_ADMIN_OPTIONAL',
-        message: 'CreateTenantDto.initialAdmin must be required (remove @IsOptional).',
-        content: 'initialAdmin: InitialAdminDto',
-      },
-    ];
+  if (!/@IsOptional\s*\(\s*\)/.test(decoratorBlock)) {
+    return [];
   }
 
-  return [];
+  return [
+    initialAdminOptionalViolation(
+      relativePath,
+      getLineNumberForIndex(content, content.indexOf('initialAdmin: InitialAdminDto')),
+      'CreateTenantDto.initialAdmin must be required (remove @IsOptional).',
+      'initialAdmin: InitialAdminDto',
+    ),
+  ];
 }
 
 function main(): void {

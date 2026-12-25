@@ -12,5 +12,8 @@
   "request_timeout": "Webhook request timed out",
   "missing_response_status": "Missing HTTP response status code",
   "operation_aborted": "The operation was aborted",
-  "upstream_http_error": "Webhook endpoint returned HTTP {statusCode} {statusMessage}"
+  "upstream_http_error": "Webhook endpoint returned HTTP {statusCode} {statusMessage}",
+  "delivery_not_found": "Webhook delivery not found",
+  "delivery_not_replayable": "Only failed or retrying deliveries can be replayed",
+  "delivery_payload_invalid": "Delivery payload is missing required event fields"
 }

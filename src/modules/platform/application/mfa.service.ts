@@ -1,9 +1,10 @@
-import { Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomBytes } from 'node:crypto';
 import * as QRCode from 'qrcode';
 import { Repository } from 'typeorm';
 import { PasswordHashService } from '../../../common/services/password-hash.service';
+import { consumeRecoveryCode } from '../../../common/utils/recovery-code.util';
 import { buildTotp, createTotpSecret, verifyTotpToken } from '../../../common/utils/totp.util';
 import { PlatformUser } from '../domain/entities/platform-user.entity';
 
@@ -88,40 +89,35 @@ export class MFAService {
     return codes;
   }
 
-  /**
-   * Verify backup code
-   */
-  async verifyBackupCode(providedCode: string, storedCodes: string[]): Promise<boolean> {
-    const normalizedCode = providedCode.toUpperCase().trim();
+  /** Signs in with a backup code. Each code works once, also when two logins send it at the same moment. */
+  async useBackupCode(userId: string, providedCode: string): Promise<boolean> {
+    const code = providedCode.toUpperCase().trim();
+    const { mfaRecoveryCodes } = await this.getUserWithFields(userId, ['mfaRecoveryCodes']);
 
-    for (const storedCode of storedCodes) {
-      if (await this.passwordHashService.verify(storedCode, normalizedCode)) {
-        return true;
+    for (const hashedCode of mfaRecoveryCodes ?? []) {
+      if (await this.passwordHashService.verify(hashedCode, code)) {
+        const used = await consumeRecoveryCode(this.userRepository, PlatformUser, { id: userId }, hashedCode, 'json');
+        if (used) this.logger.warn(`Platform user ${userId} used an MFA backup code`);
+        return used;
       }
     }
-
     return false;
   }
 
-  /**
-   * Remove used backup code
-   */
-  async removeUsedBackupCode(usedCode: string, storedCodes: string[]): Promise<string[]> {
-    const normalizedCode = usedCode.toUpperCase().trim();
-
-    for (let i = 0; i < storedCodes.length; i++) {
-      const storedCode = storedCodes[i];
-      if (!storedCode) {
-        continue;
-      }
-
-      if (await this.passwordHashService.verify(storedCode, normalizedCode)) {
-        return storedCodes.filter((_, idx) => idx !== i);
-      }
+  /** The password or a current code. Failures are 400, not 401: the session itself is fine. */
+  async assertProof(userId: string, proof: { password?: string; code?: string }): Promise<void> {
+    if (!proof.password && !proof.code) {
+      throw new BadRequestException('auth.mfa_proof_required');
     }
-
-    return storedCodes;
+    const user = await this.getUserWithFields(userId, ['passwordHash', 'mfaSecret']);
+    if (proof.password) {
+      if (await this.passwordHashService.verify(user.passwordHash, proof.password)) return;
+      throw new BadRequestException('auth.incorrect_password');
+    }
+    if (user.mfaSecret && this.verifyToken(user.mfaSecret, proof.code!)) return;
+    throw new BadRequestException('auth.invalid_mfa_code');
   }
+
   /**
    * Get platform user by ID
    */
@@ -178,7 +174,8 @@ export class MFAService {
 
     const verification = await this.passwordHashService.verifyAndUpgrade(user.passwordHash, password);
     if (!verification.valid) {
-      throw new UnauthorizedException('auth.incorrect_password_mfa_disable');
+      // Not a 401: the session is fine, and clients end it on 401.
+      throw new BadRequestException('auth.incorrect_password_mfa_disable');
     }
 
     if (verification.upgraded && verification.newHash) {

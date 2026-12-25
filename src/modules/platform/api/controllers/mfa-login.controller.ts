@@ -1,14 +1,15 @@
 import { Body, Controller, HttpCode, HttpStatus, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
-import { minutes, SkipThrottle, Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { minutes, SkipThrottle, Throttle } from '@nestjs/throttler';
+import { AuthThrottlerGuard } from '../../../../common/guards/auth-throttler.guard';
 import { SkipTenant } from '../../../tenants/infrastructure/decorators/skip-tenant.decorator';
 import { MFAVerifyLoginDto, PlatformAuthResponseDto } from '../dto';
 import { PlatformAuthService } from '../../application/platform-auth.service';
 
 @ApiTags('Platform - MFA Login')
 @Controller('platform/mfa')
-@UseGuards(ThrottlerGuard)
+@UseGuards(AuthThrottlerGuard)
 @SkipThrottle({ short: true, medium: true, long: true })
 @SkipTenant()
 export class MfaLoginController {

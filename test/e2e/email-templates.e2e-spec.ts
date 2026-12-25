@@ -1,13 +1,9 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../../src/app.module';
-import { TransformInterceptor } from '../../src/common/interceptors';
-import { MailService } from '../../src/modules/mail/application/mail.service';
+import { createE2eApp } from '../utils/create-e2e-app';
 import { seedTestDatabase } from '../utils/seed-data';
+import { TEST_SECRETS } from '../secrets';
 
 describe('Email Templates (E2E)', () => {
   let app: INestApplication;
@@ -15,49 +11,19 @@ describe('Email Templates (E2E)', () => {
   let _tenantId: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed test database to get admin user
     const dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
     const email = seedData.admin.email;
-    const password = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const password = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     const tenantHost = `${seedData.tenantId}.example.com`;
 
     const loginResponse = await request(app.getHttpServer())
       .post('/api/v1/auth/login')
       .set('Host', tenantHost)
       .send({ email, password });
-
-    if (loginResponse.status !== 200) {
-      console.error('Login failed. Status:', loginResponse.status);
-      console.error('Response Body:', JSON.stringify(loginResponse.body, null, 2));
-      throw new Error('Failed to login as admin for E2E tests');
-    }
 
     adminToken = loginResponse.body.data.accessToken;
     _tenantId = seedData.tenantId;

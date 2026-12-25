@@ -8,7 +8,10 @@ import {
 } from '../../../../test/helpers/mock-factories';
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { BookingRepository } from '../../bookings/infrastructure/booking.repository';
+import { TenantsService } from '../../tenants/application/tenants.service';
 import type { CreateBudgetDto } from '../api/dto/budget.dto';
+import type { Booking } from '../../bookings/domain/entities/booking.entity';
 import type { DepartmentBudget } from '../domain/entities/department-budget.entity';
 import type { PurchaseInvoice } from '../domain/entities/purchase-invoice.entity';
 import type { Transaction } from '../domain/entities/transaction.entity';
@@ -22,6 +25,7 @@ describe('FinancialReportService', () => {
   let transactionRepo: MockRepository<Transaction>;
   let budgetRepo: MockRepository<DepartmentBudget>;
   let purchaseInvoiceRepo: MockRepository<PurchaseInvoice>;
+  let bookingRepo: MockRepository<Booking>;
 
   const mockTenantId = 'tenant-123';
 
@@ -53,6 +57,14 @@ describe('FinancialReportService', () => {
           provide: PurchaseInvoiceRepository,
           useValue: mockPurchaseInvoiceRepo,
         },
+        {
+          provide: BookingRepository,
+          useValue: createMockRepository(),
+        },
+        {
+          provide: TenantsService,
+          useValue: { findOne: jest.fn().mockResolvedValue({ timezone: 'Asia/Baghdad', baseCurrency: 'USD' }) },
+        },
       ],
     }).compile();
 
@@ -60,6 +72,7 @@ describe('FinancialReportService', () => {
     transactionRepo = module.get(TransactionRepository);
     budgetRepo = module.get(DepartmentBudgetRepository);
     purchaseInvoiceRepo = module.get(PurchaseInvoiceRepository);
+    bookingRepo = module.get(BookingRepository);
 
     mockTenantContext(mockTenantId);
     // Mock getTenantIdOrThrow specifically if needed, but mockTenantContext does it for getTenantId
@@ -158,23 +171,15 @@ describe('FinancialReportService', () => {
         }),
       ] as unknown as DepartmentBudget[]);
 
-      // Mock query builder for date range
       const qbMock = {
+        innerJoin: jest.fn().mockReturnThis(),
         select: jest.fn().mockReturnThis(),
         addSelect: jest.fn().mockReturnThis(),
-        where: jest.fn().mockReturnThis(),
         andWhere: jest.fn().mockReturnThis(),
-        getRawOne: jest.fn().mockResolvedValue({
-          minStart: new Date(),
-          maxEnd: new Date(),
-        }),
         groupBy: jest.fn().mockReturnThis(),
-        getRawMany: jest.fn().mockResolvedValue([{ department: 'Eng', total: '500' }]),
+        getRawMany: jest.fn().mockResolvedValue([{ budgetId: 'b1', total: '500' }]),
       };
       budgetRepo.createQueryBuilder = jest.fn().mockReturnValue(qbMock);
-
-      // Mock transaction query builder
-      transactionRepo.createQueryBuilder = jest.fn().mockReturnValue(qbMock);
 
       const result = await service.getBudgetReport('2024-01');
 
@@ -254,6 +259,7 @@ describe('FinancialReportService', () => {
       expect(result.lines).toHaveLength(3);
       expect(result.totals).toEqual({
         income: 900,
+        refunds: 0,
         expense: 200,
         payroll: 0,
         net: 700,
@@ -299,6 +305,7 @@ describe('FinancialReportService', () => {
       expect(firstLine.referenceId).toBe('PI-2026-001');
       expect(result.totals).toEqual({
         income: 0,
+        refunds: 0,
         expense: 350,
         payroll: 0,
         net: -350,
@@ -331,6 +338,7 @@ describe('FinancialReportService', () => {
       expect(result.entityId).toBe('user-1');
       expect(result.totals).toEqual({
         income: 0,
+        refunds: 0,
         expense: 0,
         payroll: 800,
         net: -800,
@@ -343,12 +351,10 @@ describe('FinancialReportService', () => {
       const qbMock = {
         select: jest.fn().mockReturnThis(),
         addSelect: jest.fn().mockReturnThis(),
-        from: jest.fn().mockReturnThis(),
-        where: jest.fn().mockReturnThis(),
         andWhere: jest.fn().mockReturnThis(),
         groupBy: jest.fn().mockReturnThis(),
         orderBy: jest.fn().mockReturnThis(),
-        setParameters: jest.fn().mockReturnThis(),
+        setParameter: jest.fn().mockReturnThis(),
         getRawMany: jest.fn().mockResolvedValue([
           {
             packageId: 'pkg-low',
@@ -371,17 +377,21 @@ describe('FinancialReportService', () => {
         ]),
       };
 
-      transactionRepo.createQueryBuilder.mockReturnValue(qbMock as never);
+      bookingRepo.createQueryBuilder.mockReturnValue(qbMock as never);
 
       const result = await service.getPackageProfitability({
         startDate: '2026-01-01',
         endDate: '2026-01-31',
       });
 
-      expect(transactionRepo.createQueryBuilder).toHaveBeenCalledWith('tq');
-      expect(qbMock.where).toHaveBeenCalledWith('b.tenant_id = :tenantId', { tenantId: mockTenantId });
-      expect(qbMock.andWhere).toHaveBeenCalledWith('b.event_date >= :startDate', { startDate: '2026-01-01' });
-      expect(qbMock.andWhere).toHaveBeenCalledWith('b.event_date <= :endDate', { endDate: '2026-01-31' });
+      // Tenant scoping comes from the booking repository's own query builder.
+      expect(bookingRepo.createQueryBuilder).toHaveBeenCalledWith('b');
+      expect(qbMock.andWhere).toHaveBeenCalledWith('b.event_date >= :start', {
+        start: new Date('2025-12-31T21:00:00.000Z'),
+      });
+      expect(qbMock.andWhere).toHaveBeenCalledWith('b.event_date < :end', {
+        end: new Date('2026-01-31T21:00:00.000Z'),
+      });
 
       expect(result).toEqual([
         {

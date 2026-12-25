@@ -9,7 +9,7 @@ async function addConstraintIfMissing(
     | unknown[]
     | undefined;
 
-  if (existing && existing.length > 0) {
+  if ((existing?.length ?? 0) > 0) {
     return;
   }
 

@@ -15,6 +15,12 @@ describe('applyOpenApiExportEnv', () => {
     expect(env.CURSOR_SECRET).toBe(OPENAPI_EXPORT_FALLBACKS.CURSOR_SECRET);
   });
 
+  it('names the product the same on every machine', () => {
+    const env = applyOpenApiExportEnv({ APP_NAME: 'Local', COMPANY_NAME: 'Local', COMPANY_URL: 'http://localhost' });
+
+    expect(env).toMatchObject({ APP_NAME: 'Softy ERP', COMPANY_NAME: 'Softy', COMPANY_URL: 'https://erp.soft-y.org' });
+  });
+
   it('preserves explicit auth secrets while still applying export defaults', () => {
     const env: Record<string, string | undefined> = {
       JWT_SECRET: 'existing-jwt-secret',

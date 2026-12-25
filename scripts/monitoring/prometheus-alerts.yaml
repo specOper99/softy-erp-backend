@@ -108,6 +108,33 @@ groups:
           summary: "Database Connection Pool Near Exhaustion"
           description: "PostgreSQL connections are at {{ $value | humanizePercentage }} of max_connections."
 
+      # POOL_SIZING.md / WP-7.1.c — Node pg pool waiting > 0 for 5m
+      - alert: DbPoolWaitingClients
+        expr: softy_db_pool_waiting > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "Postgres pool clients waiting"
+          description: "{{ $value }} clients waiting for a free DB connection for 5 minutes. Check DB_POOL_SIZE vs replicas (docs/performance/POOL_SIZING.md)."
+          runbook_url: "docs/performance/POOL_SIZING.md"
+
+      # Saturation = (total - idle) / total when total > 0
+      - alert: DbPoolSaturationHigh
+        expr: |
+          (
+            (softy_db_pool_total - softy_db_pool_idle) / clamp_min(softy_db_pool_total, 1)
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: critical
+          component: database
+        annotations:
+          summary: "Postgres pool saturation > 85%"
+          description: "Node pool saturation is {{ $value | humanizePercentage }} for 5 minutes. Block release / scale pool or replicas."
+          runbook_url: "docs/performance/POOL_SIZING.md"
+
       - alert: NodeJSEventLoopLag
         expr: nodejs_eventloop_lag_seconds > 0.1
         for: 2m
@@ -116,6 +143,32 @@ groups:
         annotations:
           summary: "High Node.js Event Loop Lag"
           description: "Event loop lag is {{ $value }}s, indicating potential blocking operations."
+
+  - name: softy-erp-outbox-alerts
+    rules:
+      # WP-7.2 — outbox age p95 above email freshness SLO (1 min) from reliability/slos.md
+      - alert: OutboxPendingAgeHigh
+        expr: softy_outbox_pending_age_p95_seconds > 60
+        for: 5m
+        labels:
+          severity: warning
+          component: outbox
+          slo: freshness
+        annotations:
+          summary: "Outbox pending age p95 above SLO"
+          description: "Pending outbox age p95 is {{ $value }}s (target < 60s for async freshness). Check relay workers, kill switches, BullMQ."
+          runbook_url: "docs/ops/OUTBOX_OPERATIONS.md"
+
+      - alert: OutboxPendingBacklog
+        expr: softy_outbox_pending_events > 500
+        for: 10m
+        labels:
+          severity: warning
+          component: outbox
+        annotations:
+          summary: "Large outbox pending backlog"
+          description: "{{ $value }} PENDING outbox events for 10 minutes."
+          runbook_url: "docs/ops/OUTBOX_OPERATIONS.md"
 
   - name: softy-erp-synthetic-alerts
     rules:

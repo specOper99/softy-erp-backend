@@ -1,27 +1,29 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": [
-    "src/main.ts",
-    "src/instrument.ts",
-    "src/database/data-source.ts",
-    "src/database/create-admin.ts",
-    "src/database/migrate.ts",
-    "src/database/seed.ts",
-    "src/**/*.spec.ts",
-    "scripts/**/*.ts",
-    "scripts/**/*.js",
-    "test/**/*.ts",
-    "load-tests/**/*.js"
-  ],
-  "project": [
-    "src/**/*.ts",
-    "scripts/**/*.{ts,js}",
-    "test/**/*.ts",
-    "load-tests/**/*.js"
-  ],
-  "ignore": [
-    "src/database/migrations/**"
-  ],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "src/main.ts",
+        "src/instrument.ts",
+        "src/database/data-source.ts",
+        "src/database/create-admin.ts",
+        "src/database/migrate.ts",
+        "src/database/seed.ts",
+        "src/database/wait-for-migrations.ts",
+        "src/**/*.spec.ts",
+        "scripts/**/*.ts",
+        "scripts/**/*.js",
+        "test/**/*.ts",
+        "load-tests/**/*.js"
+      ],
+      "project": ["src/**/*.ts", "scripts/**/*.{ts,js}", "test/**/*.ts", "load-tests/**/*.js"]
+    },
+    "packages/*": {
+      "entry": ["src/index.ts"],
+      "project": ["src/**/*.ts"]
+    }
+  },
+  "ignore": ["src/database/migrations/**"],
   "ignoreBinaries": ["k6"],
   "ignoreDependencies": ["k6", "express"],
   "ignoreIssues": {
@@ -41,7 +43,11 @@
     "src/database/**": ["exports"],
     "src/modules/**/decorators/**": ["exports"],
     "src/modules/tenants/guards/subscription.guard.ts": ["exports"],
-    "src/modules/users/domain/events/**": ["exports"]
+    "src/modules/users/domain/events/**": ["exports"],
+    "src/modules/**/index.ts": ["files", "exports"],
+    "src/modules/**/domain/{entities,enums}/*.ts": ["files", "exports"],
+    "src/modules/bookings/domain/events/refund-recorded.event.ts": ["files"],
+    "src/modules/hr/infrastructure/staff-availability-slot.repository.ts": ["files"]
   },
   "rules": {
     "exports": "error",

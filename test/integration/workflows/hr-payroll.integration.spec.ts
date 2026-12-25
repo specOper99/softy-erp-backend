@@ -1,402 +1,175 @@
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { getRepositoryToken } from '@nestjs/typeorm';
-import type { Repository } from 'typeorm';
-import { DataSource, In } from 'typeorm';
 import { randomUUID } from 'node:crypto';
-import { CacheUtilsService } from '../../../src/common/cache/cache-utils.service';
-import { ExportService } from '../../../src/common/services/export.service';
-import { DistributedLockService } from '../../../src/common/services/distributed-lock.service';
+import type { DataSource, EntityManager } from 'typeorm';
+import { TenantAwareRepository } from '../../../src/common/repositories/tenant-aware.repository';
 import { TenantContextService } from '../../../src/common/services/tenant-context.service';
-
-void globalThis.fetch;
-import { AuditPublisher } from '../../../src/modules/audit/application/audit.publisher';
-import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
-import { DashboardGateway } from '../../../src/modules/dashboard/api/dashboard.gateway';
-import { DepartmentBudget } from '../../../src/modules/finance/domain/entities/department-budget.entity';
+import { PayoutRelayService } from '../../../src/modules/finance/application/payout-relay.service';
 import { EmployeeWallet } from '../../../src/modules/finance/domain/entities/employee-wallet.entity';
 import { Payout } from '../../../src/modules/finance/domain/entities/payout.entity';
 import { Transaction } from '../../../src/modules/finance/domain/entities/transaction.entity';
 import { PayoutStatus } from '../../../src/modules/finance/domain/enums/payout-status.enum';
-import { CurrencyService } from '../../../src/modules/finance/application/currency.service';
-import { FinanceService } from '../../../src/modules/finance/application/finance.service';
-import { WalletService } from '../../../src/modules/finance/application/wallet.service';
+import { TransactionType } from '../../../src/modules/finance/domain/enums/transaction-type.enum';
+import { PayoutRepository } from '../../../src/modules/finance/infrastructure/payout.repository';
+import type { PaymentGateway, PayoutTriggerResult } from '../../../src/modules/hr/application/payment-gateway.service';
+import { HrService } from '../../../src/modules/hr/application/hr.service';
+import { PayrollService } from '../../../src/modules/hr/application/payroll.service';
 import { PayrollRun } from '../../../src/modules/hr/domain/entities/payroll-run.entity';
 import { Profile } from '../../../src/modules/hr/domain/entities/profile.entity';
-import { HrService } from '../../../src/modules/hr/application/hr.service';
-import { ProfileRepository } from '../../../src/modules/hr/infrastructure/profile.repository';
 import { PayrollRunRepository } from '../../../src/modules/hr/infrastructure/payroll-run.repository';
-import { PayrollService } from '../../../src/modules/hr/application/payroll.service';
-import { MockPaymentGatewayService } from '../../../src/modules/hr/application/payment-gateway.service';
-import { MailService } from '../../../src/modules/mail/application/mail.service';
-import { TenantsService } from '../../../src/modules/tenants/tenants.service';
+import { ProfileRepository } from '../../../src/modules/hr/infrastructure/profile.repository';
+import type { UsersService } from '../../../src/modules/users/application/users.service';
 import { User } from '../../../src/modules/users/domain/entities/user.entity';
 import { Role } from '../../../src/modules/users/domain/enums/role.enum';
-import { UsersService } from '../../../src/modules/users/application/users.service';
+import { createTestDataSource } from '../../utils/create-test-datasource';
+import { createFinanceHarness, openLock, seedTenant } from '../../utils/finance-harness';
 
 describe('HR Payroll Workflow Integration', () => {
-  let module: TestingModule;
-  let _hrService!: HrService;
-  let payrollService!: PayrollService;
-  let _financeService!: FinanceService;
-  let dataSource!: DataSource;
-  let userRepository: Repository<User>;
-  let profileRepository: Repository<Profile>;
-  let walletRepository: Repository<EmployeeWallet>;
-  let payoutRepository: Repository<Payout>;
-  let transactionRepository: Repository<Transaction>;
-  let payrollRunRepository: Repository<PayrollRun>;
-  let bookingRepository: Repository<Booking>;
-  let budgetRepository: Repository<DepartmentBudget>;
-  let _paymentGateway!: MockPaymentGatewayService;
+  let dataSource: DataSource;
+  let tenantId: string;
+  let payroll: PayrollService;
+  let relay: PayoutRelayService;
+  let hr: HrService;
+  const audit = jest.fn().mockResolvedValue(undefined);
+  const triggerPayout = jest.fn<Promise<PayoutTriggerResult>, Parameters<PaymentGateway['triggerPayout']>>();
 
-  const usersServiceMock = {
-    findOne: jest.fn(async (id: string) => {
-      const user = await userRepository.findOne({ where: { id } });
-      if (!user) throw new Error('User not found');
-      return user;
-    }),
-    findMany: jest.fn(async (ids: string[]) => {
-      if (ids.length === 0) return [];
-      return userRepository.find({ where: { id: In(ids) } });
-    }),
-  };
+  const runPayroll = () => TenantContextService.run(tenantId, () => payroll.runPayroll());
+  const ledger = () => dataSource.getRepository(Transaction).findBy({ tenantId });
 
-  const tenantId = randomUUID();
-
-  beforeAll(async () => {
-    // Mock tenant context
-    jest.spyOn(TenantContextService, 'getTenantIdOrThrow').mockReturnValue(tenantId);
-    jest.spyOn(TenantContextService, 'getTenantId').mockReturnValue(tenantId);
-
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
-
-    console.log(
-      'Entities loaded in DataSource:',
-      dataSource.entityMetadatas
-        .map((m) => m.name)
-        .sort()
-        .join(', '),
-    );
-
-    userRepository = dataSource.getRepository(User);
-    profileRepository = dataSource.getRepository(Profile);
-    walletRepository = dataSource.getRepository(EmployeeWallet);
-    payoutRepository = dataSource.getRepository(Payout);
-    transactionRepository = dataSource.getRepository(Transaction);
-    payrollRunRepository = dataSource.getRepository(PayrollRun);
-    bookingRepository = dataSource.getRepository(Booking);
-    budgetRepository = dataSource.getRepository(DepartmentBudget);
-
-    module = await Test.createTestingModule({
-      providers: [
-        HrService,
-        PayrollService,
-        {
-          provide: FinanceService,
-          useValue: {},
-        },
-        MockPaymentGatewayService,
-        {
-          provide: MailService,
-          useValue: {
-            sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-          },
-        },
-        {
-          provide: AuditPublisher,
-          useValue: { log: jest.fn().mockResolvedValue(undefined) },
-        },
-        {
-          provide: TenantsService,
-          useValue: {
-            findAll: jest.fn().mockResolvedValue([]),
-            findOne: jest.fn().mockResolvedValue({ id: tenantId, baseCurrency: 'USD' }),
-          },
-        },
-        {
-          provide: DataSource,
-          useValue: dataSource,
-        },
-        {
-          provide: CurrencyService,
-          useValue: {
-            getExchangeRate: jest.fn().mockResolvedValue(1),
-            convert: jest.fn().mockImplementation((a) => Promise.resolve(a)),
-          },
-        },
-        // HR Repos
-        { provide: getRepositoryToken(Profile), useValue: profileRepository },
-        {
-          provide: ProfileRepository,
-          useValue: new ProfileRepository(profileRepository),
-        },
-        {
-          provide: getRepositoryToken(PayrollRun),
-          useValue: payrollRunRepository,
-        },
-        {
-          provide: PayrollRunRepository,
-          useValue: new PayrollRunRepository(payrollRunRepository),
-        },
-        {
-          provide: getRepositoryToken(EmployeeWallet),
-          useValue: walletRepository,
-        },
-        // Finance Repos
-        {
-          provide: getRepositoryToken(Transaction),
-          useValue: transactionRepository,
-        },
-        { provide: getRepositoryToken(Booking), useValue: bookingRepository },
-        {
-          provide: getRepositoryToken(DepartmentBudget),
-          useValue: budgetRepository,
-        },
-        {
-          provide: ExportService,
-          useValue: { exportToCsv: jest.fn(), exportToPdf: jest.fn() },
-        },
-
-        {
-          provide: UsersService,
-          useValue: usersServiceMock,
-        },
-        {
-          provide: WalletService,
-          useValue: {
-            getOrCreateWalletWithManager: jest.fn(
-              async (
-                manager: {
-                  findOne: (entityClass: unknown, options: unknown) => Promise<unknown>;
-                  create: (entityClass: unknown, entity: unknown) => unknown;
-                  save: (entity: unknown) => Promise<unknown>;
-                },
-                userId: string,
-              ) => {
-                const existing = await manager.findOne(EmployeeWallet, { where: { userId, tenantId } });
-                if (existing) return existing;
-                const wallet = manager.create(EmployeeWallet, {
-                  userId,
-                  tenantId,
-                  pendingBalance: 0,
-                  payableBalance: 0,
-                });
-                return manager.save(wallet);
-              },
-            ),
-            resetPayableBalance: jest.fn(
-              async (
-                manager: {
-                  findOne: (entityClass: unknown, options: unknown) => Promise<EmployeeWallet | null>;
-                  save: (entity: EmployeeWallet) => Promise<EmployeeWallet>;
-                },
-                userId: string,
-              ) => {
-                const wallet = await manager.findOne(EmployeeWallet, { where: { userId, tenantId } });
-                if (!wallet) return;
-                wallet.payableBalance = 0;
-                return manager.save(wallet);
-              },
-            ),
-          },
-        },
-        {
-          provide: DashboardGateway,
-          useValue: { server: { emit: jest.fn() } },
-        },
-        {
-          provide: CacheUtilsService,
-          useValue: { clearCachePattern: jest.fn() },
-        },
-        {
-          provide: DistributedLockService,
-          useValue: {
-            withLock: jest.fn(async (_resource: string, fn: () => Promise<unknown>) => fn()),
-          },
-        },
-      ],
-    }).compile();
-
-    _hrService = module.get<HrService>(HrService);
-    payrollService = module.get<PayrollService>(PayrollService);
-    _financeService = module.get<FinanceService>(FinanceService);
-    _paymentGateway = module.get<MockPaymentGatewayService>(MockPaymentGatewayService);
-  });
-
-  afterAll(async () => {
-    await module?.close();
-    await dataSource.destroy();
-  });
-
-  beforeEach(async () => {
-    // Cleanup in correct order
-    await transactionRepository.createQueryBuilder().delete().execute();
-    await payoutRepository.createQueryBuilder().delete().execute();
-    await payrollRunRepository.createQueryBuilder().delete().execute();
-    await walletRepository.createQueryBuilder().delete().execute();
-    await profileRepository.createQueryBuilder().delete().execute();
-    await bookingRepository.createQueryBuilder().delete().execute();
-    await userRepository.createQueryBuilder().delete().execute();
-    // await budgetRepository.createQueryBuilder().delete().execute(); // Table missing
-
-    jest.spyOn(TenantContextService, 'getTenantId').mockReturnValue(tenantId);
-  });
-
-  it('should execute full payroll workflow for employee with pending commissions', async () => {
-    // 1. Setup Employee
-    const user = await userRepository.save({
-      email: 'employee@test.com',
-      passwordHash: 'hashed',
-      firstName: 'John',
-      lastName: 'Doe',
-      role: Role.FIELD_STAFF,
-      tenantId,
-    });
-
-    // 2. Setup Profile with Base Salary
-    await profileRepository.save({
+  const hire = async (employee: { baseSalary: number; pendingBalance: number; payableBalance: number }) => {
+    const user = await dataSource
+      .getRepository(User)
+      .save({ email: `${randomUUID()}@test.local`, passwordHash: 'x', role: Role.FIELD_STAFF, tenantId });
+    await dataSource.getRepository(Profile).save({
       userId: user.id,
       firstName: 'John',
       lastName: 'Doe',
-      email: 'employee@test.com',
-      baseSalary: 3000.0,
+      baseSalary: employee.baseSalary,
       bankAccount: 'US123456789',
       tenantId,
     });
-
-    // 3. Setup Wallet with commissions
-    const wallet = await walletRepository.save({
+    await dataSource.getRepository(EmployeeWallet).save({
       userId: user.id,
-      pendingBalance: 500.0, // Should stay
-      payableBalance: 200.0, // Should be paid out
+      pendingBalance: employee.pendingBalance,
+      payableBalance: employee.payableBalance,
       tenantId,
     });
+    return () => dataSource.getRepository(EmployeeWallet).findOneByOrFail({ userId: user.id, tenantId });
+  };
 
-    // 4. Mock Gateway Success
-    jest.spyOn(_paymentGateway, 'triggerPayout').mockResolvedValue({
-      success: true,
-      transactionReference: 'GATEWAY-REF-123',
-    });
+  beforeAll(async () => {
+    dataSource = await createTestDataSource().initialize();
+    const finance = createFinanceHarness(dataSource);
+    relay = new PayoutRelayService(
+      new TenantAwareRepository(dataSource.getRepository(Payout)),
+      { triggerPayout, checkPayoutStatus: jest.fn().mockResolvedValue({ status: 'NOT_FOUND' }) },
+      finance.walletService,
+      finance.financeService,
+      dataSource,
+      openLock,
+      finance.tenantsService,
+    );
+    payroll = new PayrollService(
+      new ProfileRepository(dataSource.getRepository(Profile)),
+      new PayrollRunRepository(dataSource.getRepository(PayrollRun)),
+      new PayoutRepository(dataSource.getRepository(Payout)),
+      finance.walletService,
+      {} as never,
+      { log: jest.fn().mockResolvedValue(undefined) } as never,
+      dataSource,
+      finance.tenantsService,
+      openLock,
+      relay,
+      finance.eventBus,
+    );
+  });
 
-    // 5. Execute Payroll
-    const result = await payrollService.runPayroll();
+  beforeAll(() => {
+    const { walletService } = createFinanceHarness(dataSource);
+    const usersService = {
+      createWithManager: (manager: EntityManager, user: Partial<User> & { password: string }) =>
+        manager.save(User, { email: user.email, role: user.role, tenantId: user.tenantId, passwordHash: 'x' }),
+      findOne: (id: string) => dataSource.getRepository(User).findOneBy({ id }),
+    };
+    hr = new HrService(
+      new ProfileRepository(dataSource.getRepository(Profile)),
+      walletService,
+      { log: audit } as never,
+      dataSource,
+      usersService as unknown as UsersService,
+    );
+  });
 
-    // 6. Verification
+  afterAll(async () => dataSource?.destroy());
 
-    // a) Payroll Run Response
-    expect(result.totalEmployees).toBe(1);
-    expect(result.totalPayout).toBe(3200); // 3000 base + 200 commission
-    expect(result.transactionIds).toHaveLength(1);
+  beforeEach(async () => {
+    await dataSource.query('TRUNCATE TABLE "transactions", "payouts", "tenants", "users" CASCADE');
+    triggerPayout.mockReset();
+    tenantId = await seedTenant(dataSource);
+  });
 
-    // b) Wallet Updated (Payable reset, Pending kept)
-    const updatedWallet = await walletRepository.findOneBy({ id: wallet.id });
-    expect(Number(updatedWallet?.payableBalance)).toBe(0); // Reset
-    expect(Number(updatedWallet?.pendingBalance)).toBe(500); // Unchanged
+  it('should execute full payroll workflow for employee with pending commissions', async () => {
+    const wallet = await hire({ baseSalary: 3000, pendingBalance: 500, payableBalance: 200 });
+    triggerPayout.mockResolvedValue({ success: true, transactionReference: 'GATEWAY-REF-123' });
 
-    // c) Payout Record Created
-    const payout = await payoutRepository.findOneBy({
-      tenantId,
-      status: PayoutStatus.PENDING,
-    });
-    expect(payout).toBeDefined();
-    expect(payout?.notes).toContain(`Pending payroll for ${tenantId}`);
+    // 3000 salary + 200 payable commission; the pending 500 is not due yet.
+    expect(await runPayroll()).toMatchObject({ totalEmployees: 1, totalPayout: 3200, transactionIds: [] });
+    expect(await wallet()).toMatchObject({ payableBalance: 0, pendingBalance: 500 });
+    const payout = await dataSource.getRepository(Payout).findOneByOrFail({ tenantId });
+    expect(payout).toMatchObject({ status: PayoutStatus.PENDING, amount: 3200, commissionAmount: 200 });
+    // Nothing is spent until the bank has paid.
+    expect(await ledger()).toEqual([]);
 
-    const tx = await transactionRepository.findOneBy({
-      payoutId: payout?.id,
-    });
-    expect(tx).toBeDefined();
-    expect(tx?.type).toBe('PAYROLL');
-    expect(Number(tx?.amount)).toBe(3200);
+    await relay.processBatch();
+
+    expect(triggerPayout).toHaveBeenCalledWith(expect.objectContaining({ amount: 3200, bankAccount: 'US123456789' }));
+    expect(await ledger()).toEqual([
+      expect.objectContaining({
+        type: TransactionType.PAYROLL,
+        amount: 3200,
+        payoutId: payout.id,
+        idempotencyKey: `payout:${payout.id}`,
+      }),
+    ]);
+  });
+
+  it('pays the salary and bank account entered when hiring, and the ones changed later', async () => {
+    const inStudio = <T>(work: () => Promise<T>) => TenantContextService.run(tenantId, work);
+    triggerPayout.mockResolvedValue({ success: true, transactionReference: 'REF' });
+    const { profileId } = await inStudio(() =>
+      hr.createStaff({
+        user: { email: `${randomUUID()}@test.local`, password: 'unused' },
+        profile: { firstName: 'Sara', lastName: 'Ali', baseSalary: 750, bankAccount: 'IQ-OLD' },
+      }),
+    );
+
+    await inStudio(() => hr.updateProfile(profileId, { baseSalary: 900.5, bankAccount: 'IQ-NEW' }));
+    // Changing something else leaves the salary alone.
+    await inStudio(() => hr.updateProfile(profileId, { jobTitle: 'Editor' }));
+
+    expect(await runPayroll()).toMatchObject({ totalEmployees: 1, totalPayout: 900.5 });
+    await relay.processBatch();
+    expect(triggerPayout).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 900.5, bankAccount: 'IQ-NEW', employeeName: 'Sara Ali' }),
+    );
   });
 
   it('should skip employees with 0 total payout', async () => {
-    const user = await userRepository.save({
-      email: 'nopay@test.com',
-      passwordHash: 'hashed',
-      firstName: 'Jane',
-      lastName: 'Doe',
-      role: Role.FIELD_STAFF,
-      tenantId,
-    });
+    const wallet = await hire({ baseSalary: 0, pendingBalance: 100, payableBalance: 0 });
 
-    await profileRepository.save({
-      userId: user.id,
-      firstName: 'Jane',
-      baseSalary: 0, // No salary
-      tenantId,
-    });
-
-    await walletRepository.save({
-      userId: user.id,
-      pendingBalance: 100,
-      payableBalance: 0, // No payable commission
-      tenantId,
-    });
-
-    const result = await payrollService.runPayroll();
-
-    expect(result.totalEmployees).toBe(0);
-    expect(result.totalPayout).toBe(0);
-    expect(result.transactionIds).toHaveLength(0);
-
-    // No payout created
-    const payout = await payoutRepository.findOneBy({ tenantId });
-    expect(payout).toBeNull();
+    expect(await runPayroll()).toMatchObject({ totalEmployees: 0, totalPayout: 0, transactionIds: [] });
+    expect(await dataSource.getRepository(Payout).countBy({ tenantId })).toBe(0);
+    expect(await wallet()).toMatchObject({ pendingBalance: 100, payableBalance: 0 });
   });
 
   it('should handle gateway failure gracefully (mark payout FAILED, skip transaction)', async () => {
-    // Setup Employee
-    const user = await userRepository.save({
-      email: 'fail@test.com',
-      passwordHash: 'hashed',
-      firstName: 'Fail',
-      lastName: 'User',
-      role: Role.FIELD_STAFF,
-      tenantId,
-    });
+    const wallet = await hire({ baseSalary: 1000, pendingBalance: 0, payableBalance: 50 });
+    triggerPayout.mockResolvedValue({ success: false, error: 'Insufficient Funds' });
 
-    await profileRepository.save({
-      userId: user.id,
-      baseSalary: 1000,
-      tenantId,
-    });
+    expect(await runPayroll()).toMatchObject({ totalEmployees: 1, totalPayout: 1050 });
+    await relay.processBatch();
 
-    await walletRepository.save({
-      userId: user.id,
-      pendingBalance: 0,
-      payableBalance: 0,
-      tenantId,
-    });
-
-    // Mock Gateway Failure
-    jest.spyOn(_paymentGateway, 'triggerPayout').mockResolvedValue({
-      success: false,
-      error: 'Insufficient Funds',
-    });
-
-    const result = await payrollService.runPayroll();
-
-    expect(result.totalEmployees).toBe(1);
-
-    const payout = await payoutRepository.findOneBy({ tenantId });
-    expect(payout).toBeDefined();
-    expect(payout?.status).toBe(PayoutStatus.PENDING);
-
-    const transactions = await transactionRepository.find({
-      where: { tenantId },
-    });
-    expect(transactions).toHaveLength(1);
+    expect((await dataSource.getRepository(Payout).findOneByOrFail({ tenantId })).status).toBe(PayoutStatus.FAILED);
+    expect(await ledger()).toEqual([]);
+    // The commission is owed again.
+    expect((await wallet()).payableBalance).toBe(50);
   });
 });

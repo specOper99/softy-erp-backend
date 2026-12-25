@@ -1,25 +1,9 @@
-// Disable rate limiting for E2E tests
-process.env.RATE_LIMIT_ENABLED = 'false';
-
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import type { Response } from 'supertest';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors/transform.interceptor';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { seedTestDatabase } from './utils/seed-data';
-
-// Mock ThrottlerGuard
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('Platform E2E Tests', () => {
   let app: INestApplication;
@@ -28,35 +12,7 @@ describe('Platform E2E Tests', () => {
   let testTenantUserId: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendMagicLink: jest.fn().mockResolvedValue(undefined),
-        sendPasswordReset: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-    app.useGlobalInterceptors(new TransformInterceptor());
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
-    await app.init();
+    app = await createE2eApp();
 
     // Seed test database and get tenant ID
     const dataSource = app.get(DataSource);
@@ -269,22 +225,6 @@ describe('Platform E2E Tests', () => {
     });
   });
 
-  describe('Security - Data Deletion', () => {
-    it('should schedule data deletion', () => {
-      return request(app.getHttpServer())
-        .post(`/api/v1/platform/security/tenants/${testTenantId}/data-deletion`)
-        .set('Authorization', `Bearer ${platformToken}`)
-        .send({
-          reason: 'GDPR right to be forgotten request #4321',
-        })
-        .expect(202)
-        .expect((res: Response) => {
-          expect(res.body.data).toHaveProperty('scheduledDate');
-          expect(res.body.data).toHaveProperty('cancellationDeadline');
-        });
-    });
-  });
-
   describe('Security - Risk Score', () => {
     it('should get tenant risk score', () => {
       return request(app.getHttpServer())
@@ -353,54 +293,34 @@ describe('Platform E2E Tests', () => {
     });
   });
 
-  describe('Support - Time Entries Validation', () => {
-    const validTimeEntryId = '00000000-0000-0000-0000-000000000001';
-
-    it('should reject GET time entry without tenantId with 403', () => {
+  // After the impersonation tests: a tenant awaiting deletion is locked out.
+  describe('Security - Data Deletion', () => {
+    it('should schedule data deletion', () => {
       return request(app.getHttpServer())
-        .get(`/api/v1/platform/time-entries/${validTimeEntryId}`)
-        .set('Authorization', `Bearer ${platformToken}`)
-        .expect(403)
-        .expect((res: Response) => {
-          expect(res.body.message).toContain('platform.target_tenant_required');
-        });
-    });
-
-    it('should reject GET time entry with invalid tenantId format with 403', () => {
-      return request(app.getHttpServer())
-        .get(`/api/v1/platform/time-entries/${validTimeEntryId}?tenantId=not-a-uuid`)
-        .set('Authorization', `Bearer ${platformToken}`)
-        .expect(403)
-        .expect((res: Response) => {
-          expect(res.body.message).toContain('platform.invalid_tenant_id_format');
-        });
-    });
-
-    it('should reject PATCH time entry without tenantId with 403', () => {
-      return request(app.getHttpServer())
-        .patch(`/api/v1/platform/time-entries/${validTimeEntryId}`)
+        .post(`/api/v1/platform/security/tenants/${testTenantId}/data-deletion`)
         .set('Authorization', `Bearer ${platformToken}`)
         .send({
-          notes: 'Test note',
+          reason: 'GDPR right to be forgotten request #4321',
         })
-        .expect(403)
+        .expect(202)
         .expect((res: Response) => {
-          expect(res.body.message).toContain('platform.target_tenant_required');
+          expect(res.body.data).toHaveProperty('scheduledDate');
+          expect(res.body.data).toHaveProperty('cancellationDeadline');
         });
     });
+  });
 
-    it('should reject PATCH time entry with invalid tenantId format with 403', () => {
-      return request(app.getHttpServer())
-        .patch(`/api/v1/platform/time-entries/${validTimeEntryId}?tenantId=not-a-uuid`)
-        .set('Authorization', `Bearer ${platformToken}`)
-        .send({
-          notes: 'Test note',
-        })
-        .expect(403)
-        .expect((res: Response) => {
-          expect(res.body.message).toContain('platform.invalid_tenant_id_format');
-        });
-    });
+  describe('Target tenant validation', () => {
+    it.each(['analytics/tenant/not-a-uuid/health', 'security/tenants/not-a-uuid/risk-score'])(
+      'should reject an invalid tenant id with 403: %s',
+      async (path) => {
+        const res = await request(app.getHttpServer())
+          .get(`/api/v1/platform/${path}`)
+          .set('Authorization', `Bearer ${platformToken}`)
+          .expect(403);
+        expect(res.body.code).toBe('platform.invalid_tenant_id_format');
+      },
+    );
   });
 
   describe('Permission Enforcement', () => {

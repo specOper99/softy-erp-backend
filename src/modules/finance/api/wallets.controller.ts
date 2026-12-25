@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, Roles } from '../../../common/decorators';
 import { NoCache } from '../../../common/decorators/no-cache.decorator';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { RolesGuard } from '../../../common/guards';
 import { MfaRequired } from '../../auth/infrastructure/decorators/mfa-required.decorator';
 import { JwtAuthGuard } from '../../auth/infrastructure/guards/jwt-auth.guard';
@@ -27,7 +27,7 @@ export class WalletsController {
     deprecated: true,
     description: 'Use /wallets/cursor for better performance with large datasets.',
   })
-  findAll(@Query() query: PaginationDto = new PaginationDto()) {
+  findAll(@Query() query: CombinedPaginationDto = new CombinedPaginationDto()) {
     return this.walletService.getAllWallets(query);
   }
 

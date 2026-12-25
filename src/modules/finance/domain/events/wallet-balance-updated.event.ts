@@ -1,5 +1,3 @@
-import type { IEvent } from '@nestjs/cqrs';
-
 /**
  * WalletBalanceUpdatedEvent
  *
@@ -11,7 +9,7 @@ import type { IEvent } from '@nestjs/cqrs';
  * - Update real-time staff performance dashboards
  * - Trigger notifications for significant balance changes
  */
-export class WalletBalanceUpdatedEvent implements IEvent {
+export class WalletBalanceUpdatedEvent {
   constructor(
     public readonly userId: string,
     public readonly tenantId: string,

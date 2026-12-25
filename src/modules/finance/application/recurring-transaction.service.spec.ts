@@ -8,20 +8,22 @@ import {
   createMockRepository,
   mockTenantContext,
 } from '../../../../test/helpers/mock-factories';
-import type { PaginationDto } from '../../../common/dto/pagination.dto';
+import type { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { DistributedLockService } from '../../../common/services/distributed-lock.service';
-import { MetricsFactory } from '../../../common/services/metrics.factory';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { TenantsService } from '../../tenants/application/tenants.service';
 import type {
   CreateRecurringTransactionDto,
   UpdateRecurringTransactionDto,
 } from '../api/dto/recurring-transaction.dto';
-import type { RecurringTransaction } from '../domain/entities/recurring-transaction.entity';
-import { RecurringFrequency, RecurringStatus } from '../domain/entities/recurring-transaction.entity';
+import {
+  RecurringFrequency,
+  RecurringStatus,
+  RecurringTransaction,
+} from '../domain/entities/recurring-transaction.entity';
 import type { Transaction } from '../domain/entities/transaction.entity';
 import { TransactionType } from '../domain/enums/transaction-type.enum';
 import { RecurringTransactionRepository } from '../infrastructure/recurring-transaction.repository';
-import { toRruleString } from '../domain/helpers/rrule-helper';
 import { FinanceService } from './finance.service';
 import { RecurringTransactionService } from './recurring-transaction.service';
 
@@ -32,10 +34,11 @@ describe('RecurringTransactionService', () => {
   let rawRecurringQueryBuilder: {
     where: jest.Mock;
     andWhere: jest.Mock;
+    orderBy: jest.Mock;
     take: jest.Mock;
     getMany: jest.Mock;
   };
-  let counterMock: { inc: jest.Mock };
+  let manager: { findOne: jest.Mock; exists: jest.Mock; update: jest.Mock };
 
   const mockTenantId = 'tenant-123';
   const mockRecurringTransaction = createMockRecurringTransaction({
@@ -47,17 +50,15 @@ describe('RecurringTransactionService', () => {
     currency: 'USD',
     frequency: RecurringFrequency.MONTHLY,
     status: RecurringStatus.ACTIVE,
-    nextRunDate: new Date(),
     runCount: 0,
-    calculateNextRunDate: jest.fn().mockReturnValue(new Date()),
-    isComplete: jest.fn().mockReturnValue(false),
   }) as unknown as RecurringTransaction;
 
   beforeEach(async () => {
-    counterMock = { inc: jest.fn() };
+    manager = { findOne: jest.fn(), exists: jest.fn().mockResolvedValue(false), update: jest.fn() };
     rawRecurringQueryBuilder = {
       where: jest.fn().mockReturnThis(),
       andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       take: jest.fn().mockReturnThis(),
       getMany: jest.fn(),
     };
@@ -72,25 +73,15 @@ describe('RecurringTransactionService', () => {
         {
           provide: FinanceService,
           useValue: {
-            createSystemTransaction: jest.fn(),
+            createTransactionWithManager: jest.fn(),
+            notifyTransactionCreated: jest.fn().mockResolvedValue(undefined),
           },
         },
         {
           provide: DataSource,
           useValue: {
-            query: jest.fn().mockResolvedValue([{ acquired: true }]),
             createQueryBuilder: jest.fn().mockReturnValue(rawRecurringQueryBuilder),
-            createQueryRunner: jest.fn().mockReturnValue({
-              connect: jest.fn(),
-              startTransaction: jest.fn(),
-              commitTransaction: jest.fn(),
-              rollbackTransaction: jest.fn(),
-              release: jest.fn(),
-              query: jest.fn().mockResolvedValue([]),
-              manager: {
-                save: jest.fn(),
-              },
-            }),
+            transaction: (work: (m: typeof manager) => Promise<unknown>) => work(manager),
           },
         },
         {
@@ -102,10 +93,8 @@ describe('RecurringTransactionService', () => {
           },
         },
         {
-          provide: MetricsFactory,
-          useValue: {
-            getOrCreateCounter: jest.fn().mockReturnValue(counterMock),
-          },
+          provide: TenantsService,
+          useValue: { findOne: jest.fn().mockResolvedValue({ timezone: 'UTC' }) },
         },
       ],
     }).compile();
@@ -141,7 +130,8 @@ describe('RecurringTransactionService', () => {
 
       expect(recurringRepo.create).toHaveBeenCalledWith({
         ...dto,
-        nextRunDate: expect.any(Date),
+        endDate: null,
+        nextRunDate: '2024-01-01',
         status: RecurringStatus.ACTIVE,
         rruleString: expect.stringContaining('FREQ=MONTHLY'),
       });
@@ -153,12 +143,12 @@ describe('RecurringTransactionService', () => {
     it('should return all recurring transactions for tenant', async () => {
       recurringRepo.find.mockResolvedValue([mockRecurringTransaction]);
 
-      const mockPaginationDto = {
+      const mockCombinedPaginationDto = {
         getSkip: () => 0,
         getTake: () => 20,
-      } as unknown as PaginationDto;
+      } as unknown as CombinedPaginationDto;
 
-      const result = await service.findAll(mockPaginationDto);
+      const result = await service.findAll(mockCombinedPaginationDto);
 
       expect(recurringRepo.find).toHaveBeenCalledWith({
         skip: 0,
@@ -221,135 +211,71 @@ describe('RecurringTransactionService', () => {
     });
   });
 
+  // The posting itself (dates, limits, idempotency, rollback) is covered on a real database in
+  // test/integration/workflows/recurring-transactions.integration.spec.ts.
   describe('processDueTransactions', () => {
-    it('should process due transactions', async () => {
-      const dueTransactions = [{ ...mockRecurringTransaction }];
-      rawRecurringQueryBuilder.getMany.mockResolvedValue(dueTransactions);
-      financeService.createSystemTransaction.mockResolvedValue({
-        id: 'tx-1',
-      } as Transaction);
-      recurringRepo.save.mockResolvedValue({
-        ...mockRecurringTransaction,
-        runCount: 1,
-      } as unknown as RecurringTransaction);
+    const due = { ...mockRecurringTransaction, nextRunDate: '2024-01-31', startDate: '2024-01-31', interval: 1 };
 
-      await service.processDueTransactions();
-
-      expect(financeService.createSystemTransaction).toHaveBeenCalled();
-      expect(recurringRepo.save).toHaveBeenCalled();
+    beforeEach(() => {
+      rawRecurringQueryBuilder.getMany.mockResolvedValue([due]);
+      manager.findOne.mockResolvedValue({ ...due, maxOccurrences: 1 });
+      financeService.createTransactionWithManager.mockResolvedValue({ id: 'tx-1' } as Transaction);
     });
 
-    it('should handle errors gracefully and not throw', async () => {
-      const dueTransactions = [{ ...mockRecurringTransaction }];
-      rawRecurringQueryBuilder.getMany.mockResolvedValue(dueTransactions);
-      financeService.createSystemTransaction.mockRejectedValue(new Error('Failed'));
-      recurringRepo.save.mockResolvedValue({ ...mockRecurringTransaction } as unknown as RecurringTransaction);
-
-      // Should not throw
-      await expect(service.processDueTransactions()).resolves.not.toThrow();
-    });
-
-    it('failed transaction increments failureCount and lastError, and is counted in cron summary as failed', async () => {
-      const rt = {
-        ...mockRecurringTransaction,
-        failureCount: 0,
-        lastError: undefined as string | undefined,
-        save: jest.fn(),
-      } as unknown as RecurringTransaction;
-      rawRecurringQueryBuilder.getMany.mockResolvedValue([rt]);
-      financeService.createSystemTransaction.mockRejectedValue(new Error('DB timeout'));
-      recurringRepo.save.mockImplementation(async (entity) => entity as RecurringTransaction);
-
+    it('posts a due rule and moves it on in the same transaction', async () => {
       const logSpy = jest.spyOn(service['logger'], 'log');
 
       await service.processDueTransactions();
 
-      // failureCount and lastError should have been updated before saving
-      const savedArg = recurringRepo.save.mock.calls[0][0] as Partial<RecurringTransaction>;
-      expect(savedArg.failureCount).toBe(1);
-      expect(savedArg.lastError).toBe('DB timeout');
+      expect(financeService.createTransactionWithManager).toHaveBeenCalledWith(
+        manager,
+        expect.objectContaining({ amount: 5000, idempotencyKey: 'recurring:rt-123:2024-01-31' }),
+      );
+      expect(manager.update).toHaveBeenCalledWith(
+        RecurringTransaction,
+        { id: 'rt-123', tenantId: mockTenantId },
+        expect.objectContaining({ runCount: 1, nextRunDate: '2024-02-29', status: RecurringStatus.COMPLETED }),
+      );
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('1 succeeded, 0 failed'));
+    });
 
-      // Cron summary log should report 1 failed, 0 succeeded
+    it('does not count a failed notification as a failed run', async () => {
+      financeService.notifyTransactionCreated.mockRejectedValue(new Error('cache down'));
+      const logSpy = jest.spyOn(service['logger'], 'log');
+
+      await service.processDueTransactions();
+
+      expect(recurringRepo.update).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('1 succeeded, 0 failed'));
+    });
+
+    it.each([
+      [0, RecurringStatus.ACTIVE],
+      [2, RecurringStatus.FAILED],
+    ])('records a failure after %i earlier ones as %s', async (failureCount, status) => {
+      rawRecurringQueryBuilder.getMany.mockResolvedValue([{ ...due, failureCount }]);
+      financeService.createTransactionWithManager.mockRejectedValue(new Error('DB timeout'));
+      const logSpy = jest.spyOn(service['logger'], 'log');
+
+      await service.processDueTransactions();
+
+      expect(recurringRepo.update).toHaveBeenCalledWith(
+        { id: 'rt-123', status: RecurringStatus.ACTIVE },
+        { failureCount: failureCount + 1, lastError: 'DB timeout', status },
+      );
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('0 succeeded, 1 failed'));
     });
 
     it('uncaught inner rejection is still counted as failed in cron summary', async () => {
-      // This covers the case where processTransaction() itself rejects — e.g. because
-      // TenantContextService.run() throws before the inner try/catch is reached.
-      // Promise.allSettled marks such entries as { status: 'rejected' }, and the
-      // failure-counting logic handles that branch: `r.status === 'rejected'`.
-      const rt = { ...mockRecurringTransaction } as unknown as RecurringTransaction;
-      rawRecurringQueryBuilder.getMany.mockResolvedValue([rt]);
-
-      // Override the TenantContextService.run mock so the outer call rejects
-      // entirely, bypassing the catch block inside processTransaction().
+      // e.g. TenantContextService.run() throws before the inner try/catch is reached.
       (jest.spyOn(TenantContextService, 'run') as jest.SpyInstance).mockRejectedValue(
         new Error('context setup failed'),
       );
-
       const logSpy = jest.spyOn(service['logger'], 'log');
 
-      // processDueTransactions must not throw even when a transaction rejects outright.
       await expect(service.processDueTransactions()).resolves.not.toThrow();
 
-      // The cron summary must count the rejection as a failure, not a success.
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('0 succeeded, 1 failed'));
-    });
-
-    it('successful transaction is counted as succeeded in cron summary', async () => {
-      const rt = { ...mockRecurringTransaction } as unknown as RecurringTransaction;
-      rawRecurringQueryBuilder.getMany.mockResolvedValue([rt]);
-      financeService.createSystemTransaction.mockResolvedValue({ id: 'tx-ok' } as Transaction);
-      recurringRepo.save.mockImplementation(async (entity) => entity as RecurringTransaction);
-
-      const logSpy = jest.spyOn(service['logger'], 'log');
-
-      await service.processDueTransactions();
-
-      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('1 succeeded, 0 failed'));
-    });
-
-    it('should not increment disagreement counter if RRULE and legacy next dates agree', async () => {
-      const rt = {
-        ...mockRecurringTransaction,
-        rruleString: toRruleString(RecurringFrequency.MONTHLY, 1, new Date('2024-01-01T00:00:00.000Z')),
-        nextRunDate: new Date('2024-01-01T00:00:00.000Z'),
-        startDate: new Date('2024-01-01T00:00:00.000Z'),
-        calculateNextRunDate: jest.fn().mockReturnValue(new Date('2024-02-01T00:00:00.000Z')),
-        save: jest.fn(),
-      } as unknown as RecurringTransaction;
-
-      rawRecurringQueryBuilder.getMany.mockResolvedValue([rt]);
-      financeService.createSystemTransaction.mockResolvedValue({ id: 'tx-ok' } as Transaction);
-      recurringRepo.save.mockImplementation(async (entity) => {
-        return entity as RecurringTransaction;
-      });
-
-      await service.processDueTransactions();
-
-      expect(counterMock.inc).not.toHaveBeenCalled();
-    });
-
-    it('should increment disagreement counter and log warn if RRULE and legacy next dates disagree', async () => {
-      const rt = {
-        ...mockRecurringTransaction,
-        rruleString: toRruleString(RecurringFrequency.MONTHLY, 1, new Date('2024-01-31T00:00:00.000Z')),
-        nextRunDate: new Date('2024-01-31T00:00:00.000Z'),
-        startDate: new Date('2024-01-31T00:00:00.000Z'),
-        calculateNextRunDate: jest.fn().mockReturnValue(new Date('2024-03-02T00:00:00.000Z')),
-        save: jest.fn(),
-      } as unknown as RecurringTransaction;
-
-      rawRecurringQueryBuilder.getMany.mockResolvedValue([rt]);
-      financeService.createSystemTransaction.mockResolvedValue({ id: 'tx-ok' } as Transaction);
-      recurringRepo.save.mockImplementation(async (entity) => entity as RecurringTransaction);
-
-      const warnSpy = jest.spyOn(service['logger'], 'warn');
-
-      await service.processDueTransactions();
-
-      expect(counterMock.inc).toHaveBeenCalledWith({ tenant_id: rt.tenantId, transaction_id: rt.id });
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('RRULE disagreement'));
     });
   });
 });

@@ -12,7 +12,8 @@ import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { PaymentMethod } from '../../../common/enums/payment-method.enum';
 import { Invoice } from '../../finance/domain/entities/invoice.entity';
 import { Transaction } from '../../finance/domain/entities/transaction.entity';
-import { FinanceService } from '../../finance/application/finance.service';
+import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
+import { FINANCE_POSTING_PORT } from '../../finance/application/ports/finance-posting.port';
 import type { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import { Booking } from '../domain/entities/booking.entity';
@@ -80,7 +81,7 @@ describe('BookingsPaymentsService', () => {
           useValue: bookingsService,
         },
         {
-          provide: FinanceService,
+          provide: FINANCE_POSTING_PORT,
           useValue: financeService,
         },
         {
@@ -169,6 +170,26 @@ describe('BookingsPaymentsService', () => {
       expect(financeService.createTransactionWithManager).not.toHaveBeenCalled();
     });
 
+    it('rejects a payment when the booking was cancelled before the lock was taken', async () => {
+      wireManager({ ...mockBooking, status: BookingStatus.CANCELLED } as typeof mockBooking);
+
+      await expect(service.recordPayment('booking-123', { amount: 100 }, mockAdminUser)).rejects.toThrow(
+        'booking.payment_only_confirmed_or_completed',
+      );
+      expect(financeService.createTransactionWithManager).not.toHaveBeenCalled();
+    });
+
+    it('sends the receipt to the client although the locked row is loaded without them', async () => {
+      wireManager({ ...mockBooking, client: undefined } as unknown as typeof mockBooking);
+
+      await service.recordPayment('booking-123', { amount: 100 }, mockAdminUser);
+
+      expect(managerSave).toHaveBeenCalledWith(
+        OutboxEvent,
+        expect.objectContaining({ payload: expect.objectContaining({ clientEmail: 'client@example.com' }) }),
+      );
+    });
+
     it('rejects overpay above remaining balance under lock', async () => {
       const partiallyPaid = createMockBooking({
         id: 'booking-123',
@@ -188,7 +209,12 @@ describe('BookingsPaymentsService', () => {
     });
 
     it('replays idempotent payment without creating a second transaction', async () => {
-      const existingTx = { id: 'txn-existing', bookingId: 'booking-123', idempotencyKey: 'pay-key-1234567890' };
+      const existingTx = {
+        id: 'txn-existing',
+        bookingId: 'booking-123',
+        type: TransactionType.INCOME,
+        idempotencyKey: 'pay-key-1234567890',
+      };
       managerFindOne = jest.fn().mockImplementation((entity: unknown) => {
         if (entity === Booking) return Promise.resolve(mockBooking);
         if (entity === Transaction) return Promise.resolve(existingTx);
@@ -302,6 +328,23 @@ describe('BookingsPaymentsService', () => {
       await expect(service.recordRefund('booking-123', { amount: 50 }, mockAdminUser)).rejects.toThrow(
         BadRequestException,
       );
+    });
+
+    it('replays an idempotent refund without refunding again', async () => {
+      wireManager({ ...mockBooking, amountPaid: 200 } as typeof mockBooking);
+      managerFindOne.mockImplementation((entity: unknown) =>
+        Promise.resolve(
+          entity === Transaction
+            ? { id: 'refund-1', bookingId: 'booking-123', type: TransactionType.REFUND }
+            : { ...mockBooking, amountPaid: 200 },
+        ),
+      );
+
+      await service.recordRefund('booking-123', { amount: 50, idempotencyKey: 'refund-key-000001' }, mockAdminUser);
+
+      expect(financeService.createTransactionWithManager).not.toHaveBeenCalled();
+      expect(financeService.notifyTransactionCreated).not.toHaveBeenCalled();
+      expect(managerSave).not.toHaveBeenCalled();
     });
 
     it('throws BadRequestException when refund exceeds amount paid', async () => {

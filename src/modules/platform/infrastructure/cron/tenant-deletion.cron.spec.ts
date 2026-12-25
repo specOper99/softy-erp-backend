@@ -33,8 +33,8 @@ describe('TenantDeletionCron', () => {
     cron = module.get(TenantDeletionCron);
   });
 
-  it('processes due tenants', async () => {
-    const qb = {
+  beforeEach(() => {
+    tenantRepo.createQueryBuilder.mockReturnValue({
       where: jest.fn().mockReturnThis(),
       andWhere: jest.fn().mockReturnThis(),
       orderBy: jest.fn().mockReturnThis(),
@@ -43,12 +43,20 @@ describe('TenantDeletionCron', () => {
         { id: 'tenant-1', status: TenantStatus.PENDING_DELETION },
         { id: 'tenant-2', status: TenantStatus.PENDING_DELETION },
       ]),
-    };
-    tenantRepo.createQueryBuilder.mockReturnValue(qb);
+    } as never);
+  });
 
+  it('processes due tenants', async () => {
     const result = await cron.processBatch();
 
     expect(result.processed).toBe(2);
     expect(executor.executeScheduledDeletion).toHaveBeenCalledTimes(2);
+  });
+
+  it('deletes nothing more once the job lock is lost', async () => {
+    const result = await cron.processBatch(AbortSignal.abort());
+
+    expect(result.processed).toBe(0);
+    expect(executor.executeScheduledDeletion).not.toHaveBeenCalled();
   });
 });

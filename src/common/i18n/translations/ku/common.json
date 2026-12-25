@@ -11,6 +11,7 @@
   "serialization_error": "کۆدەکردنەوەی داتا سەرکەوتوو نەبوو",
   "message_unavailable": "هەڵەیەک ڕوویدا. تکایە دووبارە هەوڵبدەرەوە.",
   "repository_not_provided": "دەستگەیشتنی ریپۆزیتۆری ڕێکنەخراوە",
+  "soft_delete_unsupported": "سڕینەوەی نەرم بۆ ئەم یەکەیە پشتگیری ناکرێت",
   "unsafe_tenant_query": "داواکاری تێنەنتی نادروست",
   "invalid_tenant_query_parameters": "پارامیتەری داواکاری تێنەنت نادروستە",
   "too_many_ids": "ژمارەیەکی زۆر لە ناسنامە لە داواکاریەکەدا",

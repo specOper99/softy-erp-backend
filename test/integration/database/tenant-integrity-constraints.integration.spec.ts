@@ -49,7 +49,7 @@ describe('Migrations: tenant integrity constraints', () => {
   });
 
   afterAll(async () => {
-    if (dataSource && dataSource.isInitialized) {
+    if (dataSource?.isInitialized) {
       await dataSource.destroy();
     }
   });

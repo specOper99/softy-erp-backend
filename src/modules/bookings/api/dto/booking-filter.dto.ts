@@ -1,7 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
-import { IsEnum, IsOptional } from 'class-validator';
-import { PaginationDto } from '../../../../common/dto/pagination.dto';
+import { Transform, Type } from 'class-transformer';
+import { IsBoolean, IsEnum, IsOptional } from 'class-validator';
+import { CombinedPaginationDto as BookingListPagination } from '../../../../common/dto/combined-pagination.dto';
 import { WithBookingFilterFields } from './booking-filter-fields.dto';
 
 export enum BookingSortBy {
@@ -15,7 +15,7 @@ export enum SortOrder {
   Desc = 'DESC',
 }
 
-export class BookingFilterDto extends WithBookingFilterFields(PaginationDto) {
+export class BookingFilterDto extends WithBookingFilterFields(BookingListPagination) {
   @ApiPropertyOptional({ description: 'Minimum Total Price' })
   @IsOptional()
   @Type(() => Number)
@@ -41,4 +41,17 @@ export class BookingFilterDto extends WithBookingFilterFields(PaginationDto) {
   @IsOptional()
   @IsEnum(SortOrder)
   sortOrder?: SortOrder;
+
+  @ApiPropertyOptional({
+    description: 'Admin only: include soft-deleted bookings',
+    default: false,
+  })
+  @IsOptional()
+  // Read from the raw query: implicit conversion has already turned the text "false" into true in `value`.
+  @Transform(
+    ({ obj, key }: { obj: Record<string, unknown>; key: string }) =>
+      obj[key] === true || obj[key] === 'true' || obj[key] === '1',
+  )
+  @IsBoolean()
+  includeDeleted?: boolean;
 }

@@ -8,7 +8,7 @@ export interface ClientExportRow {
   client_email: string | null;
   client_phone: string | null;
   client_notes: string | null;
-  client_createdAt: Date;
+  client_created_at: Date;
   bookingCount: string | number;
 }
 

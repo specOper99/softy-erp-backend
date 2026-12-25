@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
-import { EntityManager } from 'typeorm';
+import { EntityManager, SelectQueryBuilder } from 'typeorm';
 import { CursorAuthService } from '../../../common/services/cursor-auth.service';
 import { PasswordHashService } from '../../../common/services/password-hash.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
@@ -10,6 +10,7 @@ import { EmployeeWallet } from '../../finance/domain/entities/employee-wallet.en
 import { CreateUserDto, UpdateUserDto, UserFilterDto } from '../api/dto';
 import { User } from '../domain/entities/user.entity';
 import { Role } from '../domain/enums/role.enum';
+import { normalizeEmail } from '../domain/normalize-email';
 import { UserCreatedEvent } from '../domain/events/user-created.event';
 import { UserDeactivatedEvent } from '../domain/events/user-deactivated.event';
 import { UserDeletedEvent } from '../domain/events/user-deleted.event';
@@ -39,10 +40,11 @@ export class UsersService {
   ) {}
 
   async create(createUserDto: CreateUserDto): Promise<User> {
+    const email = await this.assertEmailAvailable(createUserDto.email);
     // Use Argon2id instead of deprecated bcrypt
     const passwordHash = await this.passwordHashService.hash(createUserDto.password);
     const user = this.userRepository.create({
-      email: createUserDto.email,
+      email,
       passwordHash,
       role: createUserDto.role,
     });
@@ -79,10 +81,11 @@ export class UsersService {
   }
 
   async createWithManager(manager: EntityManager, createUserDto: CreateUserDto & { tenantId: string }): Promise<User> {
+    const email = await this.assertEmailAvailable(createUserDto.email);
     // Use Argon2id instead of deprecated bcrypt
     const passwordHash = await this.passwordHashService.hash(createUserDto.password);
     const user = manager.create(User, {
-      email: createUserDto.email,
+      email,
       passwordHash,
       role: createUserDto.role,
       tenantId: createUserDto.tenantId,
@@ -116,12 +119,24 @@ export class UsersService {
     }
 
     if (query.search?.trim()) {
-      applyIlikeSearch(qb, ['user.email'], query.search.trim());
+      this.applyUserSearch(qb, query.search);
     }
 
     qb.skip(query.getSkip()).take(query.getTake());
 
     return qb.getMany();
+  }
+
+  /** Matches the email or the name on the employee profile. */
+  private applyUserSearch(qb: SelectQueryBuilder<User>, search: string): void {
+    applyIlikeSearch(qb, ['user.email'], search, {
+      related: [
+        (match) =>
+          `EXISTS (SELECT 1 FROM profiles sp
+            WHERE sp.user_id = user.id AND sp.tenant_id = user.tenantId AND sp.deleted_at IS NULL
+              AND ${match(["CONCAT_WS(' ', sp.first_name, sp.last_name)"])})`,
+      ],
+    });
   }
 
   async findAllCursor(query: UserFilterDto): Promise<{ data: User[]; nextCursor: string | null }> {
@@ -149,7 +164,7 @@ export class UsersService {
     }
 
     if (query.search?.trim()) {
-      applyIlikeSearch(qb, ['user.email'], query.search.trim());
+      this.applyUserSearch(qb, query.search);
     }
 
     if (query.cursor) {
@@ -200,7 +215,7 @@ export class UsersService {
   }
 
   async findByEmail(email: string, tenantId: string): Promise<User | null> {
-    return this.userRepository.findOne({ where: { email, tenantId } });
+    return this.userRepository.findByEmailInTenant(email, tenantId);
   }
 
   async findByEmailGlobal(email: string): Promise<User | null> {
@@ -227,16 +242,6 @@ export class UsersService {
     });
   }
 
-  async findByEmailWithMfaSecret(email: string, tenantId?: string): Promise<User | null> {
-    const resolvedTenantId = tenantId || TenantContextService.getTenantIdOrThrow();
-    const qb = this.userRepository
-      .createQueryBuilder('user')
-      .andWhere('user.email = :email', { email })
-      .andWhere('user.tenantId = :tenantId', { tenantId: resolvedTenantId });
-
-    return qb.addSelect('user.mfaSecret').getOne();
-  }
-
   async findByEmailWithMfaSecretGlobal(email: string): Promise<User | null> {
     return this.userRepository.findByEmailWithMfaSecretGlobal(email);
   }
@@ -261,7 +266,8 @@ export class UsersService {
     await this.userRepository.update(
       { id: userId },
       {
-        mfaSecret: secret ?? undefined,
+        // TypeORM skips undefined; only null clears the column.
+        mfaSecret: secret as string,
         isMfaEnabled: enabled,
       },
     );
@@ -276,13 +282,20 @@ export class UsersService {
     );
   }
 
+  async consumeRecoveryCode(owner: { id: string; tenantId: string }, hashedCode: string): Promise<boolean> {
+    return this.userRepository.consumeRecoveryCode(owner, hashedCode);
+  }
+
   async update(id: string, updateUserDto: UpdateUserDto): Promise<User> {
     const user = await this.findOne(id);
     const oldValues = { role: user.role, isActive: user.isActive };
 
     // SECURITY: Explicit field assignment to prevent mass assignment attacks
     // Only allow safe fields to be updated - never assign isAdmin or sensitive role fields directly
-    const allowedFields = ['email', 'role', 'isActive', 'emailVerified'] as const;
+    if (updateUserDto.email !== undefined && normalizeEmail(updateUserDto.email) !== normalizeEmail(user.email)) {
+      user.email = await this.assertEmailAvailable(updateUserDto.email);
+    }
+    const allowedFields = ['role', 'isActive', 'emailVerified'] as const;
     for (const field of allowedFields) {
       if (updateUserDto[field] !== undefined) {
         (user as unknown as Record<string, unknown>)[field] = updateUserDto[field];
@@ -364,6 +377,17 @@ export class UsersService {
     }
 
     return result.valid;
+  }
+
+  /**
+   * The unique index compares exact spelling, so it cannot see an older mixed-case row.
+   * Returns the normalized email to store.
+   */
+  private async assertEmailAvailable(email: string): Promise<string> {
+    if (await this.userRepository.findByEmailGlobal(email)) {
+      throw new ConflictException('auth.email_already_registered');
+    }
+    return normalizeEmail(email);
   }
 
   private normalizeUserFilters(query: UserFilterDto): void {

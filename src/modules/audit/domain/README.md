@@ -1,4 +1,3 @@
 # Audit module — domain layer
 
-Entities and domain types.
-TypeORM entity decorators remain here until a pure-domain split is practical.
+Domain types and re-export shims. TypeORM entities live under `infrastructure/persistence/`.

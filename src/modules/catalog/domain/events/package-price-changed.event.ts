@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class PackagePriceChangedEvent implements IEvent {
+export class PackagePriceChangedEvent {
   constructor(
     public readonly packageId: string,
     public readonly tenantId: string,

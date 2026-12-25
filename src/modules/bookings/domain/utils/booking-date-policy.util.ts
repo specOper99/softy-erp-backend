@@ -1,3 +1,5 @@
+import { addDays, startOfDayInZone } from '../../../finance/domain/helpers/calendar-date.util';
+
 const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface UtcDayRange {
@@ -28,9 +30,15 @@ export function parseDateOnlyToUtc(dateOnly: string): Date {
   return parsed;
 }
 
-export function parseCanonicalBookingDateInput(input: string): Date {
-  if (DATE_ONLY_PATTERN.test(input)) {
-    return parseDateOnlyToUtc(input);
+export function isDateOnly(input: string): boolean {
+  return DATE_ONLY_PATTERN.test(input);
+}
+
+/** A bare date means the start of that day in the tenant's timezone; a value with a time is used as given. */
+export function parseCanonicalBookingDateInput(input: string, timeZone = 'UTC'): Date {
+  if (isDateOnly(input)) {
+    parseDateOnlyToUtc(input);
+    return startOfDayInZone(input, timeZone);
   }
 
   const parsed = new Date(input);
@@ -39,6 +47,12 @@ export function parseCanonicalBookingDateInput(input: string): Date {
   }
 
   return parsed;
+}
+
+/** The instant a bare end date stops at: the start of the following day in the tenant's timezone (exclusive). */
+export function endOfDateOnlyExclusive(dateOnly: string, timeZone: string): Date {
+  parseDateOnlyToUtc(dateOnly);
+  return startOfDayInZone(addDays(dateOnly, 1), timeZone);
 }
 
 export function toUtcDateKey(date: Date): string {

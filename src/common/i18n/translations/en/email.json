@@ -8,7 +8,9 @@
     "passwordReset": "Reset Your Password",
     "emailVerification": "Verify Your Email Address",
     "newDeviceLogin": "New Login Detected",
-    "suspiciousActivity": "Security Alert: Suspicious Activity Detected"
+    "suspiciousActivity": "Security Alert: Suspicious Activity Detected",
+    "paymentReceived": "Payment Received",
+    "bookingCancelled": "Booking Cancelled"
   },
   "content": {
     "newLoginAlert": "New Login Alert",

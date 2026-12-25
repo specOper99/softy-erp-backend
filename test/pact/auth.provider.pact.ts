@@ -1,6 +1,6 @@
 import { Verifier } from '@pact-foundation/pact';
 import fs from 'node:fs';
-import path from 'path';
+import path from 'node:path';
 
 describe('Pact Verification', () => {
   const pactFilePath = path.resolve(process.cwd(), './pacts/auth_client-auth_provider.json');

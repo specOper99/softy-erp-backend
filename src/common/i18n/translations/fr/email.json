@@ -8,7 +8,9 @@
     "passwordReset": "Réinitialiser votre mot de passe",
     "emailVerification": "Vérifier votre adresse e-mail",
     "newDeviceLogin": "Nouvelle connexion détectée",
-    "suspiciousActivity": "Alerte de sécurité : activité suspecte détectée"
+    "suspiciousActivity": "Alerte de sécurité : activité suspecte détectée",
+    "paymentReceived": "Paiement reçu",
+    "bookingCancelled": "Réservation annulée"
   },
   "content": {
     "newLoginAlert": "Alerte de nouvelle connexion",

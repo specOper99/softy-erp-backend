@@ -12,6 +12,10 @@ import { HrModule } from '../hr/hr.module';
 import { MailModule } from '../mail/mail.module';
 import { MetricsModule } from '../metrics/metrics.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { IncentivesModule } from '../incentives/incentives.module';
+import { PortalModule } from '../portal/portal.module';
+import { PrivacyModule } from '../privacy/privacy.module';
+import { ReviewsModule } from '../reviews/reviews.module';
 import { TasksModule } from '../tasks/tasks.module';
 import { TenantsModule } from '../tenants/tenants.module';
 import { UsersModule } from '../users/users.module';
@@ -36,6 +40,10 @@ import { WebhooksModule } from '../webhooks/webhooks.module';
     TenantsModule,
     MetricsModule,
     WebhooksModule,
+    PrivacyModule,
+    ReviewsModule,
+    IncentivesModule,
+    PortalModule,
   ],
   exports: [
     AuthModule,
@@ -55,6 +63,10 @@ import { WebhooksModule } from '../webhooks/webhooks.module';
     TenantsModule,
     MetricsModule,
     WebhooksModule,
+    PrivacyModule,
+    ReviewsModule,
+    IncentivesModule,
+    PortalModule,
   ],
 })
 export class CoreModule {}

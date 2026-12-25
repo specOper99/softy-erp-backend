@@ -13,14 +13,13 @@ import { EndImpersonationDto, StartImpersonationDto } from '../dto/support.dto';
 import { PlatformPermission } from '../../domain/enums/platform-permission.enum';
 import { PlatformJwtAuthGuard } from '../../infrastructure/guards/platform-jwt-auth.guard';
 import { PlatformPermissionsGuard } from '../../infrastructure/guards/platform-permissions.guard';
+import type { PlatformValidatedUser } from '../../infrastructure/strategies/platform-jwt.strategy';
 import { ImpersonationService } from '../../application/impersonation.service';
 
 interface PlatformSupportRequest {
   ip: string;
   headers: { 'user-agent'?: string };
-  user: {
-    userId: string;
-  };
+  user: Pick<PlatformValidatedUser, 'id'>;
 }
 
 /**
@@ -84,7 +83,7 @@ export class PlatformSupportController {
     const result = await this.impersonationService.startImpersonation(
       tenantId,
       dto,
-      req.user.userId,
+      req.user.id,
       req.ip,
       req.headers['user-agent'] ?? 'unknown',
     );
@@ -132,7 +131,7 @@ export class PlatformSupportController {
     @Req() req: PlatformSupportRequest,
     @I18nLang() lang: Language,
   ) {
-    const session = await this.impersonationService.endImpersonation(sessionId, req.user.userId, req.ip, dto.reason);
+    const session = await this.impersonationService.endImpersonation(sessionId, req.user.id, req.ip, dto.reason);
 
     return {
       message: this.i18nService.translate('platform.impersonation_session_ended_success', { lang }),
@@ -152,7 +151,7 @@ export class PlatformSupportController {
   })
   @ApiResponse({ status: 200, description: 'List of active sessions' })
   async getActiveSessions(@Req() req: PlatformSupportRequest) {
-    return this.impersonationService.getActiveSessions(req.user.userId);
+    return this.impersonationService.getActiveSessions(req.user.id);
   }
 
   @Get('impersonate/history')
@@ -165,6 +164,6 @@ export class PlatformSupportController {
   })
   @ApiResponse({ status: 200, description: 'Impersonation history (last 50 sessions)' })
   async getImpersonationHistory(@Req() req: PlatformSupportRequest) {
-    return this.impersonationService.getHistory(req.user.userId);
+    return this.impersonationService.getHistory(req.user.id);
   }
 }

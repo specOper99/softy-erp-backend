@@ -1,12 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { DeepPartial } from 'typeorm';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../../src/app.module';
-import { TransformInterceptor } from '../../src/common/interceptors';
 import { Booking } from '../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../src/modules/bookings/domain/enums/booking-status.enum';
@@ -15,8 +10,9 @@ import { Transaction } from '../../src/modules/finance/domain/entities/transacti
 import { Currency } from '../../src/modules/finance/domain/enums/currency.enum';
 import { PaymentStatus } from '../../src/modules/finance/domain/enums/payment-status.enum';
 import { TransactionType } from '../../src/modules/finance/domain/enums/transaction-type.enum';
-import { MailService } from '../../src/modules/mail/application/mail.service';
+import { createE2eApp } from '../utils/create-e2e-app';
 import { seedTestDatabase } from '../utils/seed-data';
+import { TEST_SECRETS } from '../secrets';
 
 describe('Financial Report Controller (e2e)', () => {
   let app: INestApplication;
@@ -25,31 +21,7 @@ describe('Financial Report Controller (e2e)', () => {
   let tenantId: string;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     dataSource = app.get(DataSource);
 
@@ -57,7 +29,7 @@ describe('Financial Report Controller (e2e)', () => {
     const seedData = await seedTestDatabase(dataSource);
     tenantId = seedData.tenantId;
     const adminEmail = seedData.admin.email;
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     const tenantHost = `${tenantId}.example.com`;
 
     const loginResponse = await request(app.getHttpServer())
@@ -123,6 +95,7 @@ describe('Financial Report Controller (e2e)', () => {
       eventDate: new Date('2023-01-15T10:00:00Z'),
       totalPrice: 5000,
       subTotal: 4500,
+      discountAmount: 0,
       taxRate: 10,
       taxAmount: 450,
       depositPercentage: 20,
@@ -132,16 +105,6 @@ describe('Financial Report Controller (e2e)', () => {
       paymentStatus: PaymentStatus.FULLY_PAID,
       status: BookingStatus.COMPLETED,
     });
-    // Link client if necessary, or assume minimal booking for finance report tests
-    // NOTE: If Booking has strict FK to Client entity, we might need to create a client first.
-    // Assuming for now standard seed might have clients or nullable logic.
-    // Let's create a Client entity just in case due to recent schema changes mentioned in task.
-    // Skipped full client creation for brevity unless test fails.
-
-    // Actually, recent changes require Client entity.
-    // Let's rely on flexible seeding or minimal requirement.
-    // Update: user prompt mentions "Normalizing Client Data" task.
-    // Let's try saving without client first, if it fails we add client.
     await bookingRepo.save(booking);
 
     // Seed Transactions
@@ -242,10 +205,8 @@ describe('Financial Report Controller (e2e)', () => {
       const pkgData = (response.body.data as Array<{ packageName: string; totalRevenue?: number }>).find(
         (d) => d.packageName === 'Wedding Premium',
       );
-      // Note: If tests run in parallel or DB isn't reset, counts might be higher.
-      // But typically E2E_DB_RESET=true ensures fresh DB or we just check > 0
       expect(pkgData).toBeDefined();
-      expect(pkgData!.totalRevenue).toBeGreaterThanOrEqual(5000);
+      expect(pkgData!.totalRevenue).toBe(5000);
     });
   });
 

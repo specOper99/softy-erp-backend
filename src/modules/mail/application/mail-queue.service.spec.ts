@@ -59,6 +59,15 @@ describe('MailQueueService', () => {
       await service.queueBookingConfirmation(data);
       expect(mockEmailQueue.add).toHaveBeenCalledWith('booking-confirmation', expect.any(Object), expect.any(Object));
     });
+
+    it('does not keep finished jobs, whose payloads can hold tokens', async () => {
+      await service.queueBookingConfirmation({ eventDate: new Date() } as unknown as BookingEmailData);
+      expect(mockEmailQueue.add).toHaveBeenCalledWith(
+        'booking-confirmation',
+        expect.any(Object),
+        expect.objectContaining({ removeOnComplete: true, removeOnFail: { age: 86_400, count: 100 } }),
+      );
+    });
   });
 
   describe('queueTaskAssignment', () => {

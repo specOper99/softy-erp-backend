@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { EventBus, IEvent } from '@nestjs/cqrs';
 import { DataSource, EntityManager, QueryRunner } from 'typeorm';
 import { TenantContextService } from '../services/tenant-context.service';
+import { DomainEventsCollector } from './domain-events.collector';
 import { toErrorMessage } from './error.util';
 
 /**
@@ -11,6 +13,7 @@ import { toErrorMessage } from './error.util';
  * 2. Provides cleaner transaction syntax
  * 3. Ensures proper QueryRunner lifecycle management
  * 4. Reduces boilerplate in service methods
+ * 5. Optionally publishes DomainEventsCollector events after commit
  *
  * ## Usage Example:
  *
@@ -45,11 +48,16 @@ import { toErrorMessage } from './error.util';
 export class TenantScopedManager {
   private readonly logger = new Logger(TenantScopedManager.name);
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly eventBus?: EventBus,
+  ) {}
 
   /**
    * Execute a function within a tenant-scoped transaction.
    * Automatically validates tenant context and manages QueryRunner lifecycle.
+   * When an EventBus is provided, drains DomainEventsCollector and publishes
+   * after a successful commit (never on rollback).
    *
    * @param work - Async function that receives EntityManager
    * @returns Promise with the result of the work function
@@ -66,8 +74,11 @@ export class TenantScopedManager {
     try {
       const result = await work(queryRunner.manager);
       await queryRunner.commitTransaction();
+      this.publishCollectedEvents(queryRunner.manager);
       return result;
     } catch (error) {
+      // Discard collected events — never publish after rollback.
+      DomainEventsCollector.drain(queryRunner.manager);
       if (queryRunner.isTransactionActive) {
         await queryRunner.rollbackTransaction();
         this.logger.warn(`Transaction rolled back for tenant ${tenantId}: ${toErrorMessage(error)}`);
@@ -103,8 +114,10 @@ export class TenantScopedManager {
     try {
       const result = await work(queryRunner);
       await queryRunner.commitTransaction();
+      this.publishCollectedEvents(queryRunner.manager);
       return result;
     } catch (error) {
+      DomainEventsCollector.drain(queryRunner.manager);
       if (queryRunner.isTransactionActive) {
         await queryRunner.rollbackTransaction();
         this.logger.warn(`Transaction rolled back for tenant ${tenantId}: ${toErrorMessage(error)}`);
@@ -112,6 +125,22 @@ export class TenantScopedManager {
       throw error;
     } finally {
       await queryRunner.release();
+    }
+  }
+
+  private publishCollectedEvents(manager: EntityManager): void {
+    const events = DomainEventsCollector.drain(manager);
+    if (!events.length) {
+      return;
+    }
+    if (!this.eventBus) {
+      this.logger.warn(
+        `Discarding ${events.length} domain event(s) after commit — TenantScopedManager has no EventBus`,
+      );
+      return;
+    }
+    for (const event of events as IEvent[]) {
+      this.eventBus.publish(event);
     }
   }
 }

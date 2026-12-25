@@ -3,15 +3,23 @@
   "rootDir": ".",
   "testEnvironment": "node",
   "testRegex": ".e2e-spec.ts$",
-  "globalSetup": "<rootDir>/jest-e2e-global-setup.ts",
-  "globalTeardown": "<rootDir>/jest-e2e-global-teardown.ts",
+  "globalSetup": "<rootDir>/jest-global-setup.ts",
+  "globalTeardown": "<rootDir>/jest-global-teardown.ts",
   "transform": {
     "^.+\\.(t|j)s$": "ts-jest"
   },
   "transformIgnorePatterns": ["node_modules/(?!(uuid|p-limit|yocto-queue)/)"],
+  "moduleNameMapper": {
+    "^p-limit$": "<rootDir>/__mocks__/p-limit.js",
+    "^htmlparser2$": "<rootDir>/__mocks__/htmlparser2.js"
+  },
   "moduleDirectories": ["node_modules", "<rootDir>/../"],
   "testPathIgnorePatterns": ["<rootDir>/../.worktrees/"],
   "modulePathIgnorePatterns": ["<rootDir>/../.worktrees/"],
-  "setupFilesAfterEnv": ["<rootDir>/jest-setup.ts", "<rootDir>/jest-e2e-setup.ts"],
+  "setupFilesAfterEnv": [
+    "<rootDir>/jest-environment-setup.ts",
+    "<rootDir>/jest-setup.ts",
+    "<rootDir>/jest-e2e-setup.ts"
+  ],
   "maxWorkers": 1
 }

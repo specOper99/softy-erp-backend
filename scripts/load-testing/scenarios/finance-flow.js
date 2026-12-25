@@ -336,8 +336,8 @@ function htmlReport(data) {
                 <td>Transaction Accuracy</td>
                 <td>${data.metrics.transaction_creation_success_rate ? (data.metrics.transaction_creation_success_rate.values.rate * 100).toFixed(3) : 'N/A'}%</td>
                 <td>99.9%</td>
-                <td class="${data.metrics.transaction_creation_success_rate && data.metrics.transaction_creation_success_rate.values.rate > 0.999 ? 'pass' : 'fail'}">
-                    ${data.metrics.transaction_creation_success_rate && data.metrics.transaction_creation_success_rate.values.rate > 0.999 ? '✓ PASS' : '✗ FAIL'}
+                <td class="${data.metrics.transaction_creation_success_rate?.values.rate > 0.999 ? 'pass' : 'fail'}">
+                    ${data.metrics.transaction_creation_success_rate?.values.rate > 0.999 ? '✓ PASS' : '✗ FAIL'}
                 </td>
             </tr>
         </table>
