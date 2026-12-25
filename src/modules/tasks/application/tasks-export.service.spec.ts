@@ -3,7 +3,10 @@ import { Test } from '@nestjs/testing';
 import { TENANT_REPO_TASK } from '../../../common/constants/tenant-repo.tokens';
 import { ExportService } from '../../../common/services/export.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { streamQueryRows } from '../../../common/utils/query-stream.util';
 import { TasksExportService } from './tasks-export.service';
+
+jest.mock('../../../common/utils/query-stream.util', () => ({ streamQueryRows: jest.fn() }));
 
 describe('TasksExportService', () => {
   let service: TasksExportService;
@@ -16,7 +19,6 @@ describe('TasksExportService', () => {
     createStreamQueryBuilder: jest.fn(() => ({
       leftJoinAndSelect: jest.fn().mockReturnThis(),
       orderBy: jest.fn().mockReturnThis(),
-      stream: jest.fn().mockResolvedValue(mockQueryStream),
     })),
   };
 
@@ -40,6 +42,7 @@ describe('TasksExportService', () => {
     }).compile();
 
     service = module.get<TasksExportService>(TasksExportService);
+    jest.mocked(streamQueryRows).mockResolvedValue(mockQueryStream as never);
     jest.spyOn(TenantContextService, 'getTenantIdOrThrow').mockReturnValue('tenant-123');
   });
 

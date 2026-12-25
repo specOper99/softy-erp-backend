@@ -1,7 +1,7 @@
 import { Reflector } from '@nestjs/core';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import type { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import type { CreateAttendanceDto, UpdateAttendanceDto } from './dto/attendance.dto';
@@ -102,14 +102,14 @@ describe('AttendanceController', () => {
   });
 
   describe('findAll', () => {
-    class ListAttendanceQueryDto extends PaginationDto {
+    class ListAttendanceQueryDto extends CombinedPaginationDto {
       userId?: string;
     }
 
     it('should return all attendance records for admin', async () => {
       service.findAll.mockResolvedValue([mockAttendance] as unknown as Attendance[]);
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
 
       const result = await controller.findAll(query, mockAdminUser as User);
 
@@ -136,7 +136,7 @@ describe('AttendanceController', () => {
     it('should only return own records for field staff', async () => {
       service.findAll.mockResolvedValue([mockAttendance] as unknown as Attendance[]);
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
 
       const result = await controller.findAll(query, mockFieldStaffUser as User);
 

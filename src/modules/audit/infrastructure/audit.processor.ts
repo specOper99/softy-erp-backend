@@ -6,7 +6,7 @@ import { DataSource } from 'typeorm';
 import { RuntimeFailure } from '../../../common/errors/runtime-failure';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { toErrorMessage } from '../../../common/utils/error.util';
-import { AuditLog } from '../domain/entities';
+import { AuditLog } from './persistence/audit-log.entity';
 
 interface AuditLogJobData {
   tenantId: string;

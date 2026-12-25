@@ -42,105 +42,130 @@ function getAllFiles(dirPath: string, files: string[] = []): string[] {
   return files;
 }
 
+interface SanitizeScanState {
+  inSingle: boolean;
+  inDouble: boolean;
+  inTemplate: boolean;
+  inLineComment: boolean;
+  inBlockComment: boolean;
+  escaped: boolean;
+}
+
+function pushWhitespacePreserving(out: string[], char: string): void {
+  out.push(char === '\n' ? '\n' : ' ');
+}
+
+function handleLineComment(char: string, out: string[], state: SanitizeScanState): void {
+  if (char === '\n') {
+    state.inLineComment = false;
+    out.push('\n');
+  } else {
+    out.push(' ');
+  }
+}
+
+function handleBlockComment(char: string, next: string, out: string[], state: SanitizeScanState): number {
+  if (char === '*' && next === '/') {
+    out.push(' ', ' ');
+    state.inBlockComment = false;
+    return 1;
+  }
+  pushWhitespacePreserving(out, char);
+  return 0;
+}
+
+function handleQuotedString(
+  char: string,
+  quote: "'" | '"' | '`',
+  out: string[],
+  state: SanitizeScanState,
+  flag: 'inSingle' | 'inDouble' | 'inTemplate',
+): void {
+  pushWhitespacePreserving(out, char);
+  if (!state.escaped && char === quote) {
+    state[flag] = false;
+  }
+  state.escaped = !state.escaped && char === '\\';
+}
+
+function handleCodeChar(char: string, next: string, out: string[], state: SanitizeScanState): number {
+  state.escaped = false;
+
+  if (char === '/' && next === '/') {
+    out.push(' ', ' ');
+    state.inLineComment = true;
+    return 1;
+  }
+
+  if (char === '/' && next === '*') {
+    out.push(' ', ' ');
+    state.inBlockComment = true;
+    return 1;
+  }
+
+  if (char === "'") {
+    out.push(' ');
+    state.inSingle = true;
+    return 0;
+  }
+
+  if (char === '"') {
+    out.push(' ');
+    state.inDouble = true;
+    return 0;
+  }
+
+  if (char === '`') {
+    out.push(' ');
+    state.inTemplate = true;
+    return 0;
+  }
+
+  out.push(char);
+  return 0;
+}
+
 function sanitizeForScanning(source: string): string {
   const out: string[] = [];
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let escaped = false;
+  const state: SanitizeScanState = {
+    inSingle: false,
+    inDouble: false,
+    inTemplate: false,
+    inLineComment: false,
+    inBlockComment: false,
+    escaped: false,
+  };
 
   for (let i = 0; i < source.length; i++) {
     const char = source.charAt(i);
     const next = source.charAt(i + 1);
 
-    if (inLineComment) {
-      if (char === '\n') {
-        inLineComment = false;
-        out.push('\n');
-      } else {
-        out.push(' ');
-      }
+    if (state.inLineComment) {
+      handleLineComment(char, out, state);
       continue;
     }
 
-    if (inBlockComment) {
-      if (char === '*' && next === '/') {
-        out.push(' ');
-        out.push(' ');
-        i++;
-        inBlockComment = false;
-      } else {
-        out.push(char === '\n' ? '\n' : ' ');
-      }
+    if (state.inBlockComment) {
+      i += handleBlockComment(char, next, out, state);
       continue;
     }
 
-    if (inSingle) {
-      out.push(char === '\n' ? '\n' : ' ');
-      if (!escaped && char === "'") {
-        inSingle = false;
-      }
-      escaped = !escaped && char === '\\';
+    if (state.inSingle) {
+      handleQuotedString(char, "'", out, state, 'inSingle');
       continue;
     }
 
-    if (inDouble) {
-      out.push(char === '\n' ? '\n' : ' ');
-      if (!escaped && char === '"') {
-        inDouble = false;
-      }
-      escaped = !escaped && char === '\\';
+    if (state.inDouble) {
+      handleQuotedString(char, '"', out, state, 'inDouble');
       continue;
     }
 
-    if (inTemplate) {
-      out.push(char === '\n' ? '\n' : ' ');
-      if (!escaped && char === '`') {
-        inTemplate = false;
-      }
-      escaped = !escaped && char === '\\';
+    if (state.inTemplate) {
+      handleQuotedString(char, '`', out, state, 'inTemplate');
       continue;
     }
 
-    escaped = false;
-
-    if (char === '/' && next === '/') {
-      out.push(' ');
-      out.push(' ');
-      i++;
-      inLineComment = true;
-      continue;
-    }
-
-    if (char === '/' && next === '*') {
-      out.push(' ');
-      out.push(' ');
-      i++;
-      inBlockComment = true;
-      continue;
-    }
-
-    if (char === "'") {
-      out.push(' ');
-      inSingle = true;
-      continue;
-    }
-
-    if (char === '"') {
-      out.push(' ');
-      inDouble = true;
-      continue;
-    }
-
-    if (char === '`') {
-      out.push(' ');
-      inTemplate = true;
-      continue;
-    }
-
-    out.push(char);
+    i += handleCodeChar(char, next, out, state);
   }
 
   return out.join('');
@@ -261,20 +286,24 @@ function checkFile(filePath: string): Violation[] {
 
 function buildReport(violations: Violation[], scannedFileCount: number): string {
   const lines: string[] = [];
-  lines.push('Tenant Query Safety Report');
-  lines.push(`Scanned files: ${scannedFileCount}`);
-  lines.push(`Violations: ${violations.length}`);
-  lines.push('');
-  lines.push('Rule:');
-  lines.push('- Disallow unbracketed .orWhere() in tenant-scoped QueryBuilders.');
-  lines.push('- Safe pattern: .andWhere(new Brackets((qb) => qb.where(...).orWhere(...))).');
-  lines.push('');
-  lines.push('Violations:');
+  lines.push(
+    'Tenant Query Safety Report',
+    `Scanned files: ${scannedFileCount}`,
+    `Violations: ${violations.length}`,
+    '',
+    'Rule:',
+    '- Disallow unbracketed .orWhere() in tenant-scoped QueryBuilders.',
+    '- Safe pattern: .andWhere(new Brackets((qb) => qb.where(...).orWhere(...))).',
+    '',
+    'Violations:',
+  );
 
   for (const violation of violations) {
-    lines.push(`- ${violation.file}:${violation.line} [${violation.rule}]`);
-    lines.push(`  ${violation.message}`);
-    lines.push(`  ${violation.content}`);
+    lines.push(
+      `- ${violation.file}:${violation.line} [${violation.rule}]`,
+      `  ${violation.message}`,
+      `  ${violation.content}`,
+    );
   }
 
   return `${lines.join('\n')}\n`;

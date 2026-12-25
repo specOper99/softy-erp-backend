@@ -8,7 +8,9 @@
     "passwordReset": "إعادة تعيين كلمة المرور",
     "emailVerification": "التحقق من عنوان البريد الإلكتروني",
     "newDeviceLogin": "تم اكتشاف تسجيل دخول جديد",
-    "suspiciousActivity": "تنبيه أمني: تم اكتشاف نشاط مشبوه"
+    "suspiciousActivity": "تنبيه أمني: تم اكتشاف نشاط مشبوه",
+    "paymentReceived": "تم استلام الدفعة",
+    "bookingCancelled": "تم إلغاء الحجز"
   },
   "content": {
     "newLoginAlert": "تنبيه تسجيل دخول جديد",

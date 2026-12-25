@@ -105,3 +105,16 @@ jobs:
         
       - name: Run NPM Audit
         run: npm audit --audit-level=high
+
+  gitleaks:
+    name: Gitleaks
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

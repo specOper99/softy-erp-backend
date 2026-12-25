@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 
-const LOCALHOST_IPS = new Set(['127.0.0.1', '::1']);
+/** Loopback markers for mock geo lookup — not outbound endpoints. */
+const LOCALHOST_IPS = new Set([
+  '127.0.0.1', // NOSONAR S1313 — localhost sentinel for geoip mock
+  '::1', // NOSONAR S1313 — localhost sentinel for geoip mock
+]);
 const MOCK_LOCATIONS = [
   { country: 'US', city: 'New York' },
   { country: 'UK', city: 'London' },
@@ -16,7 +20,7 @@ export class GeoIpService {
     if (parts.length === 4) {
       const lastOctetStr = parts[3];
       if (lastOctetStr) {
-        const lastOctet = parseInt(lastOctetStr, 10);
+        const lastOctet = Number.parseInt(lastOctetStr, 10);
         if (!Number.isNaN(lastOctet)) return MOCK_LOCATIONS[lastOctet % 3]!;
       }
     }

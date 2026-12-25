@@ -22,14 +22,12 @@
                 {{#if cancellationReason}}
                 <p><strong>Reason:</strong> {{cancellationReason}}</p>
                 {{/if}}
-                <hr style="border: 0; border-top: 1px solid #e5e7eb; margin: 15px 0;">
-                <p><strong>Total Paid:</strong> ${{amountPaid}}</p>
                 {{#if refundAmount}}
-                <p style="font-weight: bold; color: #16a34a;">Refund Amount: ${{refundAmount}} ({{refundPercentage}}%)
-                </p>
-                <p style="color: #6b7280; font-size: 13px;">Your refund will be processed within 5-7 business days.</p>
-                {{else}}
-                <p style="color: #9ca3af; font-size: 13px;">No refund applicable based on our cancellation policy.</p>
+                <p style="font-weight: bold; color: #16a34a;">Already refunded to you: {{refundAmount}}</p>
+                {{/if}}
+                {{#if amountPaid}}
+                <p style="font-weight: bold;">Paid and not refunded: {{amountPaid}}</p>
+                <p style="color: #6b7280; font-size: 13px;">This cancellation does not start a refund. Please contact {{tenantName}} about this amount.</p>
                 {{/if}}
             </div>
 

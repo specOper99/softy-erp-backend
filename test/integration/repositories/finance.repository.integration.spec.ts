@@ -1,16 +1,18 @@
 import type { Repository } from 'typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
-import { ProcessingType } from '../../../src/modules/catalog/domain/entities/task-type.entity';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
 import { Invoice } from '../../../src/modules/finance/domain/entities/invoice.entity';
 import { Transaction } from '../../../src/modules/finance/domain/entities/transaction.entity';
 import { TransactionType } from '../../../src/modules/finance/domain/enums/transaction-type.enum';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
 import { TaskStatus } from '../../../src/modules/tasks/domain/enums/task-status.enum';
+import { createTestDataSource } from '../../utils/create-test-datasource';
+import { resetDatabase } from '../../utils/reset-database';
 
 describe('FinanceRepository Integration Tests', () => {
   let dataSource: DataSource;
@@ -26,18 +28,7 @@ describe('FinanceRepository Integration Tests', () => {
   const tenant2 = randomUUID();
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     transactionRepository = dataSource.getRepository(Transaction);
     _invoiceRepository = dataSource.getRepository(Invoice);
@@ -49,15 +40,13 @@ describe('FinanceRepository Integration Tests', () => {
   });
 
   afterAll(async () => {
-    if (dataSource && dataSource.isInitialized) {
+    if (dataSource?.isInitialized) {
       await dataSource.destroy();
     }
   });
 
   beforeEach(async () => {
-    await dataSource.query(
-      'TRUNCATE TABLE "transactions", "invoices", "tasks", "processing_types", "bookings", "service_packages", "clients" CASCADE',
-    );
+    await resetDatabase(dataSource, [tenant1, tenant2]);
   });
 
   describe('Financial Transaction Integrity', () => {
@@ -82,6 +71,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 5000,
         subTotal: 5000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -112,19 +102,20 @@ describe('FinanceRepository Integration Tests', () => {
       expect(Number(found?.booking?.totalPrice)).toBe(5000);
     });
 
-    it('should enforce check constraint for transaction references', async () => {
-      // Attempt to create transaction without any reference (booking/task/payout)
-      // This should fail due to check constraint ensuring at least one reference
-      await expect(
-        transactionRepository.save({
-          type: TransactionType.INCOME,
-          amount: 1000,
-          description: 'Invalid transaction',
-          tenantId: tenant1,
-          transactionDate: new Date(),
-          // No bookingId, taskId, or payoutId
-        }),
-      ).rejects.toThrow();
+    it('should accept a transaction without a reference (manual entry)', async () => {
+      const saved = await transactionRepository.save({
+        type: TransactionType.INCOME,
+        amount: 1000,
+        description: 'Manual entry',
+        tenantId: tenant1,
+        transactionDate: new Date(),
+      });
+
+      expect(await transactionRepository.findOneByOrFail({ id: saved.id })).toMatchObject({
+        bookingId: null,
+        taskId: null,
+        payoutId: null,
+      });
     });
 
     it('should prevent transaction with multiple references', async () => {
@@ -148,6 +139,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 5000,
         subTotal: 5000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -159,6 +151,7 @@ describe('FinanceRepository Integration Tests', () => {
       });
 
       const processingType = await processingTypeRepository.save({
+        packageId: pkg.id,
         name: 'Photography',
         description: 'Photo task',
         tenantId: tenant1,
@@ -184,7 +177,7 @@ describe('FinanceRepository Integration Tests', () => {
           tenantId: tenant1,
           transactionDate: new Date(),
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow('CHK_transactions_at_most_one_parent');
     });
   });
 
@@ -210,6 +203,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 10000,
         subTotal: 10000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -256,7 +250,7 @@ describe('FinanceRepository Integration Tests', () => {
         .andWhere('transaction.type = :type', { type: TransactionType.INCOME })
         .getRawOne();
 
-      expect(parseFloat(result.total)).toBe(10000);
+      expect(Number.parseFloat(result.total)).toBe(10000);
     });
   });
 
@@ -282,6 +276,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 5000,
         subTotal: 5000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -344,6 +339,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 5000,
         subTotal: 5000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -375,6 +371,7 @@ describe('FinanceRepository Integration Tests', () => {
         eventDate: new Date('2026-07-01'),
         totalPrice: 8000,
         subTotal: 8000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -431,8 +428,8 @@ describe('FinanceRepository Integration Tests', () => {
         .where('transaction.tenantId = :tenantId', { tenantId: tenant2 })
         .getRawOne();
 
-      expect(parseFloat(tenant1Revenue.total)).toBe(5000);
-      expect(parseFloat(tenant2Revenue.total)).toBe(8000);
+      expect(Number.parseFloat(tenant1Revenue.total)).toBe(5000);
+      expect(Number.parseFloat(tenant2Revenue.total)).toBe(8000);
     });
   });
 });

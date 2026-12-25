@@ -2,14 +2,14 @@ import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
-import { DailyMetricsRepository } from '../../analytics/infrastructure/daily-metrics.repository';
 import { BookingRepository } from '../../bookings/infrastructure/booking.repository';
-import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
 import { TransactionRepository } from '../../finance/infrastructure/transaction.repository';
 import { ProfileRepository } from '../../hr/infrastructure/profile.repository';
 import { NotificationRepository } from '../../notifications/infrastructure/notification.repository';
 import { TaskStatus } from '../../tasks/domain/enums/task-status.enum';
 import { TaskRepository } from '../../tasks/infrastructure/task.repository';
+import { TenantsService } from '../../tenants/application/tenants.service';
+import { ReportPeriod } from '../api/dto/dashboard.dto';
 import { DashboardService } from './dashboard.service';
 import { UserPreference } from '../domain/entities/user-preference.entity';
 import { UserPreferenceRepository } from '../infrastructure/user-preference.repository';
@@ -27,7 +27,6 @@ describe('DashboardService', () => {
   let transactionRepo: TransactionRepository;
   let taskRepo: TaskRepository;
   let bookingRepo: BookingRepository;
-  let metricsRepo: DailyMetricsRepository;
 
   const mockQueryBuilder = {
     select: jest.fn().mockReturnThis(),
@@ -82,16 +81,16 @@ describe('DashboardService', () => {
           useValue: mockRepository,
         },
         {
-          provide: DailyMetricsRepository,
-          useValue: mockRepository,
-        },
-        {
           provide: CacheUtilsService,
           useValue: { get: jest.fn(), set: jest.fn() },
         },
         {
           provide: NotificationRepository,
           useValue: mockRepository,
+        },
+        {
+          provide: TenantsService,
+          useValue: { findOne: jest.fn().mockResolvedValue({ timezone: 'Asia/Baghdad' }) },
         },
       ],
     }).compile();
@@ -100,7 +99,6 @@ describe('DashboardService', () => {
     transactionRepo = module.get<TransactionRepository>(TransactionRepository);
     taskRepo = module.get<TaskRepository>(TaskRepository);
     bookingRepo = module.get<BookingRepository>(BookingRepository);
-    metricsRepo = module.get<DailyMetricsRepository>(DailyMetricsRepository);
   });
 
   afterEach(() => {
@@ -112,29 +110,80 @@ describe('DashboardService', () => {
   });
 
   describe('getKpiSummary', () => {
-    it('should return KPI summary from DailyMetrics', async () => {
-      // Mock returns
-      // metricsRepo query -> { revenue: '1000', bookings: '10' }
-      // taskRepo query -> { total: '20', completed: '10' }
-      // profileRepo count -> 5
-
+    it('averages the price of confirmed bookings instead of dividing revenue by bookings', async () => {
       mockQueryBuilder.getRawOne
-        .mockResolvedValueOnce({ revenue: '1000', bookings: '10' }) // Metrics result
-        .mockResolvedValueOnce({ total: '20', completed: '10' }); // Task result
-
-      mockRepository.count.mockResolvedValueOnce(5); // Profile count
+        .mockResolvedValueOnce({ income: '1000' }) // Ledger
+        .mockResolvedValueOnce({ total: '3', averagePrice: '1250.505' }) // Bookings
+        .mockResolvedValueOnce({ total: '20', completed: '10' }) // Tasks
+        .mockResolvedValueOnce({ total: '6', active: '5', onLeave: '1' }); // Staff
 
       const result = await service.getKpiSummary();
 
-      expect(metricsRepo.createQueryBuilder).toHaveBeenCalledWith('m');
-      expect(metricsRepo.createQueryBuilder).toHaveBeenCalledWith('m');
-
+      expect(transactionRepo.createQueryBuilder).toHaveBeenCalledWith('t');
+      expect(bookingRepo.createQueryBuilder).toHaveBeenCalledWith('b');
       expect(result).toEqual({
         totalRevenue: 1000,
-        totalBookings: 10,
+        totalBookings: 3,
         taskCompletionRate: 50,
-        averageBookingValue: 100, // 1000 / 10
+        averageBookingValue: 1250.51,
         activeStaffCount: 5,
+      });
+    });
+
+    it('returns zeros when the period has no data', async () => {
+      mockQueryBuilder.getRawOne
+        .mockResolvedValueOnce({ income: null })
+        .mockResolvedValueOnce({ total: '0', averagePrice: null })
+        .mockResolvedValueOnce({ total: '0', completed: null })
+        .mockResolvedValueOnce({ total: '0', active: null, onLeave: null });
+
+      await expect(service.getKpiSummary()).resolves.toEqual({
+        totalRevenue: 0,
+        totalBookings: 0,
+        taskCompletionRate: 0,
+        averageBookingValue: 0,
+        activeStaffCount: 0,
+      });
+    });
+  });
+
+  describe('periods', () => {
+    // Baghdad is UTC+3, so each day starts at 21:00 UTC the day before.
+    it.each([
+      [ReportPeriod.DAY, '2026-08-19T21:00:00.000Z'],
+      [ReportPeriod.WEEK, '2026-08-13T21:00:00.000Z'],
+      [ReportPeriod.MONTH, '2026-07-31T21:00:00.000Z'],
+      [ReportPeriod.QUARTER, '2026-06-30T21:00:00.000Z'],
+      [ReportPeriod.YEAR, '2025-12-31T21:00:00.000Z'],
+    ])('%s runs from the start of the calendar period to the end of the day', async (period, start) => {
+      mockQueryBuilder.getRawMany.mockResolvedValue([]);
+
+      await service.getPackageStats({ period, endDate: '2026-08-20' });
+
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith('b.createdAt >= :start AND b.createdAt < :end', {
+        start: new Date(start),
+        end: new Date('2026-08-20T21:00:00.000Z'),
+      });
+    });
+  });
+
+  describe('getStudioKpis', () => {
+    it('counts active staff and staff on leave', async () => {
+      mockQueryBuilder.getRawOne
+        .mockResolvedValueOnce({ total: '4', todayBookings: '1' }) // Bookings
+        .mockResolvedValueOnce({ total: '9', todayTasks: '2' }) // Tasks
+        .mockResolvedValueOnce({ total: '6', active: '5', onLeave: '1' }) // Staff
+        .mockResolvedValueOnce({ total: '1000', monthly: '400' }); // Revenue
+      mockRepository.count.mockResolvedValueOnce(3); // Unread notifications
+
+      await expect(service.getStudioKpis()).resolves.toMatchObject({
+        todayBookings: 1,
+        todayTasks: 2,
+        totalStaff: 6,
+        activeStaff: 5,
+        onLeaveStaff: 1,
+        monthlyRevenue: 400,
+        unreadNotifications: 3,
       });
     });
   });
@@ -142,22 +191,22 @@ describe('DashboardService', () => {
   describe('getRevenueSummary', () => {
     it('should return revenue stats', async () => {
       const mockStats = [
-        { month: '2023-01', revenue: '1000', payouts: '200' },
-        { month: '2023-02', revenue: '1500', payouts: '300' },
+        { month: '2023-01', income: '1000', payroll: '200' },
+        { month: '2023-02', income: '1500', payroll: '300' },
       ];
       mockQueryBuilder.getRawMany.mockResolvedValue(mockStats);
 
       const result = await service.getRevenueSummary();
 
       expect(transactionRepo.createQueryBuilder).toHaveBeenCalledWith('t');
-      expect(mockQueryBuilder.setParameter).toHaveBeenCalledWith('income', TransactionType.INCOME);
+      expect(mockQueryBuilder.setParameter).toHaveBeenCalledWith('timeZone', 'Asia/Baghdad');
       expect(result).toEqual([
         { month: '2023-01', revenue: 1000, payouts: 200, net: 800 },
         { month: '2023-02', revenue: 1500, payouts: 300, net: 1200 },
       ]);
     });
     it('should handle null values in revenue stats', async () => {
-      const mockStats = [{ month: '2023-01', revenue: null, payouts: null }];
+      const mockStats = [{ month: '2023-01', income: null, payroll: null }];
       mockQueryBuilder.getRawMany.mockResolvedValue(mockStats);
 
       const result = await service.getRevenueSummary();

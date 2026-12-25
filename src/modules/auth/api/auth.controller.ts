@@ -24,9 +24,11 @@ import {
   ApiTags,
   getSchemaPath,
 } from '@nestjs/swagger';
-import { minutes, SkipThrottle, Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { minutes, SkipThrottle, Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
+import type { RequestWithTokenClaims } from '../../../common/types/token-claims';
 import { ApiErrorResponses, CurrentUser } from '../../../common/decorators';
+import { AuthThrottlerGuard } from '../../../common/guards/auth-throttler.guard';
 import type { Language } from '../../../common/i18n';
 import { I18nLang, I18nService } from '../../../common/i18n';
 import { SkipTenant } from '../../tenants/infrastructure/decorators/skip-tenant.decorator';
@@ -39,6 +41,7 @@ import {
   ForgotPasswordDto,
   LoginDto,
   LogoutDto,
+  MfaProofDto,
   MfaResponseDto,
   MfaVerifyRecoveryDto,
   MfaVerifyTotpDto,
@@ -66,7 +69,7 @@ import { JwtAuthGuard } from '../infrastructure/guards/jwt-auth.guard';
   'TOO_MANY_REQUESTS',
 )
 @Controller('auth')
-@UseGuards(ThrottlerGuard)
+@UseGuards(AuthThrottlerGuard)
 // Skip the named profiles (short/medium/long) — they are configured globally but each
 // auth endpoint already carries its own @Throttle({ default: ... }) override.
 // Without this, the 'short' profile (3 req/1s) silently stacks on every auth route.
@@ -95,7 +98,7 @@ export class AuthController {
 
   @Post('login')
   @SkipTenant()
-  @Throttle({ default: { limit: 5, ttl: minutes(1) } })
+  @Throttle({ default: { limit: 10, ttl: minutes(1) } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Login with email and password',
@@ -141,7 +144,7 @@ export class AuthController {
 
   @Post('refresh')
   @SkipTenant()
-  @Throttle({ default: { limit: 10, ttl: minutes(1) } }) // 10 attempts per minute
+  @Throttle({ default: { limit: 30, ttl: minutes(1) } }) // Per refresh token, see AuthThrottlerGuard
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh access token using refresh token' })
   @ApiBody({ type: RefreshTokenDto })
@@ -183,9 +186,16 @@ export class AuthController {
   @Post('mfa/generate')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Generate MFA secret and QR code' })
-  async generateMfa(@CurrentUser() user: User): Promise<MfaResponseDto> {
-    return this.authService.generateMfaSecret(user);
+  @Throttle({ default: { limit: 10, ttl: minutes(5) } })
+  @ApiOperation({
+    summary: 'Generate MFA secret and QR code',
+    description:
+      'The secret stays pending until confirmed with mfa/enable. While MFA is enabled, the password or a current code is required.',
+  })
+  @ApiBody({ type: MfaProofDto, required: false })
+  @ApiResponse({ status: 400, description: 'Password or code missing or wrong' })
+  async generateMfa(@CurrentUser() user: User, @Body() proof: MfaProofDto): Promise<MfaResponseDto> {
+    return this.authService.generateMfaSecret(user, proof);
   }
 
   @Post('mfa/enable')
@@ -217,9 +227,11 @@ export class AuthController {
   @ApiBearerAuth()
   @Throttle({ default: { limit: 5, ttl: minutes(5) } }) // 5 attempts per 5 minutes
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Disable MFA' })
-  async disableMfa(@CurrentUser() user: User): Promise<void> {
-    return this.authService.disableMfa(user);
+  @ApiOperation({ summary: 'Disable MFA', description: 'Requires the password or a current code.' })
+  @ApiBody({ type: MfaProofDto, required: false })
+  @ApiResponse({ status: 400, description: 'Password or code missing or wrong' })
+  async disableMfa(@CurrentUser() user: User, @Body() proof: MfaProofDto): Promise<void> {
+    return this.authService.disableMfa(user, proof);
   }
 
   @Post('mfa/verify-totp')
@@ -298,10 +310,16 @@ export class AuthController {
   @ApiOperation({
     summary: 'Regenerate recovery codes',
     description:
-      'Generates new recovery codes and invalidates old ones. Store these securely - they are shown only once!',
+      'Generates new recovery codes and invalidates old ones. Store these securely - they are shown only once! Requires the password or a current code.',
   })
-  async regenerateRecoveryCodes(@CurrentUser() user: User): Promise<RecoveryCodesResponseDto> {
-    const codes = await this.authService.generateRecoveryCodes(user);
+  @ApiBody({ type: MfaProofDto, required: false })
+  @ApiOkResponse({ description: 'New recovery codes', type: RecoveryCodesResponseDto })
+  @ApiResponse({ status: 400, description: 'Password or code missing or wrong' })
+  async regenerateRecoveryCodes(
+    @CurrentUser() user: User,
+    @Body() proof: MfaProofDto,
+  ): Promise<RecoveryCodesResponseDto> {
+    const codes = await this.authService.regenerateRecoveryCodes(user, proof);
     return {
       codes,
       remaining: codes.length,
@@ -314,9 +332,9 @@ export class AuthController {
   @ApiOperation({ summary: 'Get active sessions for current user' })
   @ApiOkResponse({ description: 'List of active sessions', type: [SessionInfoDto] })
   @ApiResponse({ status: 401, description: 'common.unauthorized_plain' })
-  async getSessions(@CurrentUser() user: User): Promise<SessionInfoDto[]> {
+  async getSessions(@CurrentUser() user: User, @Req() req: RequestWithTokenClaims): Promise<SessionInfoDto[]> {
     const sessions = await this.authService.getActiveSessions(user.id);
-    return sessions.map((s) => s.toSessionInfo());
+    return sessions.map((s) => ({ ...s.toSessionInfo(), isCurrent: s.id === req.tokenClaims?.sessionId }));
   }
 
   @Delete('sessions/:id')

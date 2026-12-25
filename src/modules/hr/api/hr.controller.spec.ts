@@ -34,6 +34,7 @@ describe('HrController', () => {
             findProfileByUserId: jest.fn().mockResolvedValue(mockProfile),
             updateProfile: jest.fn().mockResolvedValue(mockProfile),
             deleteProfile: jest.fn().mockResolvedValue(undefined),
+            restoreProfile: jest.fn().mockResolvedValue(mockProfile),
             getAvailabilityWindows: jest.fn().mockResolvedValue([]),
           },
         },
@@ -42,6 +43,8 @@ describe('HrController', () => {
           useValue: {
             runPayroll: jest.fn().mockResolvedValue({ success: true }),
             getPayrollHistory: jest.fn().mockResolvedValue([]),
+            listAwaitingTransferPayouts: jest.fn().mockResolvedValue([]),
+            confirmManualBankTransfer: jest.fn().mockResolvedValue({ id: 'payout-1', status: 'COMPLETED' }),
           },
         },
         {
@@ -123,8 +126,9 @@ describe('HrController', () => {
 
   describe('remove', () => {
     it('should call service.deleteProfile', async () => {
-      await controller.remove('uuid');
-      expect(service.deleteProfile).toHaveBeenCalledWith('uuid');
+      const user = { id: 'admin-user-id', role: Role.ADMIN } as User;
+      await controller.remove('uuid', user);
+      expect(service.deleteProfile).toHaveBeenCalledWith('uuid', 'admin-user-id');
     });
   });
 

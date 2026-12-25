@@ -1,5 +1,5 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { ConsumerInboxService } from '../../../common/services/consumer-inbox.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import {
@@ -12,6 +12,8 @@ import { Role } from '../../users/domain/enums/role.enum';
 import { UsersService } from '../../users/application/users.service';
 import { NotificationType } from '../domain/enums/notification.enum';
 import { NotificationService } from '../application/notification.service';
+import { NotificationsService } from '../application/notifications.service';
+import type { CreateNotificationDto } from '../api/dto/notification.dto';
 
 const CONSUMER_NAME = 'outbox-notification-consumer';
 
@@ -49,6 +51,7 @@ export class OutboxNotificationConsumer {
     private readonly consumerInbox: ConsumerInboxService,
     private readonly notificationService: NotificationService,
     private readonly usersService: UsersService,
+    private readonly notificationsService: NotificationsService,
     @Optional() private readonly flagsService?: FlagsService,
   ) {}
 
@@ -75,33 +78,42 @@ export class OutboxNotificationConsumer {
           return;
         }
 
-        await this.dispatchNotification(envelope);
+        await this.dispatchNotification(envelope, manager);
 
         await this.consumerInbox.recordProcessed(CONSUMER_NAME, envelope.eventId, manager);
       }),
     );
   }
 
-  private async dispatchNotification(envelope: OutboxEventEnvelope): Promise<void> {
+  private async dispatchNotification(envelope: OutboxEventEnvelope, manager: EntityManager): Promise<void> {
     switch (envelope.eventType) {
       case 'BookingCreatedEvent':
-        await this.handleBookingCreated(envelope);
+        await this.handleBookingCreated(envelope, manager);
         return;
       case 'BookingCompletedEvent':
-        await this.handleBookingCompleted(envelope);
+        await this.handleBookingCompleted(envelope, manager);
         return;
       case 'TaskAssignedEvent':
-        await this.handleTaskAssigned(envelope);
+        await this.handleTaskAssigned(envelope, manager);
         return;
       case 'TaskCompletedEvent':
-        await this.handleTaskCompleted(envelope);
+        await this.handleTaskCompleted(envelope, manager);
         return;
       default:
         this.logger.warn(`No notification mapping for ${envelope.eventType}`);
     }
   }
 
-  private async handleBookingCompleted(envelope: OutboxEventEnvelope): Promise<void> {
+  /** Writes in the inbox transaction, unless the recipient turned this type off. */
+  private async notify(manager: EntityManager, dto: CreateNotificationDto & { userId: string }): Promise<void> {
+    if (!(await this.notificationsService.shouldSendInApp(dto.userId, dto.type))) {
+      this.logger.debug(`In-app ${dto.type} is turned off for user ${dto.userId} — skipping`);
+      return;
+    }
+    await this.notificationService.createNotification(dto, manager);
+  }
+
+  private async handleBookingCompleted(envelope: OutboxEventEnvelope, manager: EntityManager): Promise<void> {
     const payload = envelope.payload;
     const bookingId = asString(payload.bookingId, envelope.aggregateId);
     const completedAt = asDate(payload.completedAt);
@@ -110,7 +122,7 @@ export class OutboxNotificationConsumer {
     const notifiableUsers = await this.usersService.findByRoles([Role.ADMIN, Role.OPS_MANAGER]);
 
     for (const user of notifiableUsers) {
-      await this.notificationService.createNotification({
+      await this.notify(manager, {
         userId: user.id,
         tenantId,
         type: NotificationType.BOOKING_COMPLETED,
@@ -128,7 +140,7 @@ export class OutboxNotificationConsumer {
     );
   }
 
-  private async handleBookingCreated(envelope: OutboxEventEnvelope): Promise<void> {
+  private async handleBookingCreated(envelope: OutboxEventEnvelope, manager: EntityManager): Promise<void> {
     const payload = envelope.payload;
     const bookingId = asString(payload.bookingId, envelope.aggregateId);
     const clientName = asString(payload.clientName, 'Client');
@@ -140,7 +152,7 @@ export class OutboxNotificationConsumer {
     const notifiableUsers = await this.usersService.findByRoles([Role.ADMIN, Role.OPS_MANAGER]);
 
     for (const user of notifiableUsers) {
-      await this.notificationService.createNotification({
+      await this.notify(manager, {
         userId: user.id,
         tenantId,
         type: NotificationType.BOOKING_CREATED,
@@ -158,7 +170,7 @@ export class OutboxNotificationConsumer {
     this.logger.log(`Outbox notifications created for booking ${bookingId} (${notifiableUsers.length} users)`);
   }
 
-  private async handleTaskAssigned(envelope: OutboxEventEnvelope): Promise<void> {
+  private async handleTaskAssigned(envelope: OutboxEventEnvelope, manager: EntityManager): Promise<void> {
     const payload = envelope.payload;
     const tenantId = envelope.tenantId!;
     const taskId = asString(payload.taskId, envelope.aggregateId);
@@ -175,7 +187,7 @@ export class OutboxNotificationConsumer {
       return;
     }
 
-    await this.notificationService.createNotification({
+    await this.notify(manager, {
       userId: user.id,
       tenantId,
       type: NotificationType.TASK_ASSIGNED,
@@ -195,7 +207,7 @@ export class OutboxNotificationConsumer {
     this.logger.log(`Outbox notification created for task assignment ${taskId} (${user.id})`);
   }
 
-  private async handleTaskCompleted(envelope: OutboxEventEnvelope): Promise<void> {
+  private async handleTaskCompleted(envelope: OutboxEventEnvelope, manager: EntityManager): Promise<void> {
     const payload = envelope.payload;
     const tenantId = envelope.tenantId!;
     const taskId = asString(payload.taskId, envelope.aggregateId);
@@ -208,7 +220,7 @@ export class OutboxNotificationConsumer {
       return;
     }
 
-    await this.notificationService.createNotification({
+    await this.notify(manager, {
       userId: assignedUserId,
       tenantId,
       type: NotificationType.TASK_COMPLETED,

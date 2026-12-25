@@ -1,4 +1,5 @@
 import {
+  endOfDateOnlyExclusive,
   parseCanonicalBookingDateInput,
   parseDateOnlyToUtc,
   toUtcDateKey,
@@ -25,6 +26,14 @@ describe('booking-date-policy util', () => {
     expect(range.dayKey).toBe('2030-01-15');
     expect(range.dayStart.toISOString()).toBe('2030-01-15T00:00:00.000Z');
     expect(range.dayEnd.toISOString()).toBe('2030-01-16T00:00:00.000Z');
+  });
+
+  it("puts a date-only input on the studio's day and leaves full instants alone", () => {
+    expect(parseCanonicalBookingDateInput('2032-03-08', 'Asia/Baghdad').toISOString()).toBe('2032-03-07T21:00:00.000Z');
+    expect(endOfDateOnlyExclusive('2032-03-08', 'Asia/Baghdad').toISOString()).toBe('2032-03-08T21:00:00.000Z');
+    expect(parseCanonicalBookingDateInput('2032-03-08T10:00:00.000Z', 'Asia/Baghdad').toISOString()).toBe(
+      '2032-03-08T10:00:00.000Z',
+    );
   });
 
   it('rejects malformed date-only input', () => {

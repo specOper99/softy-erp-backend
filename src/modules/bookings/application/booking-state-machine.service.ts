@@ -42,7 +42,7 @@ export class BookingStateMachineService {
       };
     }
 
-    const allowedTargets = this.allowedTransitions[currentStatus] || [];
+    const allowedTargets = this.allowedTransitions[currentStatus] ?? [];
     const isValid = allowedTargets.includes(targetStatus);
 
     if (!isValid) {
@@ -63,7 +63,7 @@ export class BookingStateMachineService {
   }
 
   getAvailableTransitions(currentStatus: BookingStatus): BookingStatus[] {
-    return this.allowedTransitions[currentStatus] || [];
+    return this.allowedTransitions[currentStatus] ?? [];
   }
 
   isTerminalState(status: BookingStatus): boolean {

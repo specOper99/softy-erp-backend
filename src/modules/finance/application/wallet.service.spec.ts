@@ -3,7 +3,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
-import type { EntityManager } from 'typeorm';
+import { DataSource, type EntityManager } from 'typeorm';
 import type { MockRepository } from '../../../../test/helpers/mock-factories';
 import {
   createMockEmployeeWallet,
@@ -11,14 +11,28 @@ import {
   mockTenantContext,
 } from '../../../../test/helpers/mock-factories';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
+import { DomainEventsCollector } from '../../../common/utils/domain-events.collector';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
 import { EmployeeWallet } from '../domain/entities/employee-wallet.entity';
+import { WalletBalanceUpdatedEvent } from '../domain/events/wallet-balance-updated.event';
 import { WalletRepository } from '../infrastructure/wallet.repository';
 import { WalletService } from './wallet.service';
+
+function createTxManager(overrides: Partial<EntityManager> = {}): EntityManager {
+  return {
+    queryRunner: { isTransactionActive: true, data: {} },
+    findOne: jest.fn(),
+    create: jest.fn().mockImplementation((_entity, data) => data),
+    save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
+    ...overrides,
+  } as unknown as EntityManager;
+}
 
 describe('WalletService', () => {
   let service: WalletService;
   let mockWalletRepository: MockRepository<EmployeeWallet>;
+  let mockEventBus: { publish: jest.Mock };
+  let mockDataSource: { transaction: jest.Mock };
 
   const mockTenantId = 'tenant-1';
   const mockUserId = 'user-1';
@@ -31,6 +45,15 @@ describe('WalletService', () => {
   beforeEach(async () => {
     mockTenantContext(mockTenantId);
     mockWalletRepository = createMockTenantAwareRepository<EmployeeWallet>();
+    mockEventBus = { publish: jest.fn() };
+    mockDataSource = {
+      transaction: jest.fn().mockImplementation(async (cb: (m: EntityManager) => Promise<unknown>) => {
+        const manager = createTxManager({
+          findOne: jest.fn().mockResolvedValue(mockWallet),
+        });
+        return cb(manager);
+      }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -41,7 +64,11 @@ describe('WalletService', () => {
         },
         {
           provide: EventBus,
-          useValue: { publish: jest.fn() },
+          useValue: mockEventBus,
+        },
+        {
+          provide: DataSource,
+          useValue: mockDataSource,
         },
       ],
     }).compile();
@@ -54,31 +81,11 @@ describe('WalletService', () => {
   });
 
   describe('getOrCreateWallet', () => {
-    it('should return existing wallet if found', async () => {
-      mockWalletRepository.findOne.mockResolvedValue(mockWallet);
-
+    it('should run inside a DataSource transaction with manager lock path', async () => {
       const result = await service.getOrCreateWallet(mockUserId);
 
+      expect(mockDataSource.transaction).toHaveBeenCalled();
       expect(result).toEqual(mockWallet);
-      expect(mockWalletRepository.findOne).toHaveBeenCalledWith({
-        where: { userId: mockUserId },
-      });
-    });
-
-    it('should create new wallet if not found', async () => {
-      mockWalletRepository.findOne.mockResolvedValueOnce(null);
-      mockWalletRepository.create.mockReturnValue(mockWallet);
-      mockWalletRepository.save.mockResolvedValue(mockWallet);
-
-      const result = await service.getOrCreateWallet(mockUserId);
-
-      expect(result).toEqual(mockWallet);
-      expect(mockWalletRepository.create).toHaveBeenCalledWith({
-        userId: mockUserId,
-        pendingBalance: 0,
-        payableBalance: 0,
-      });
-      expect(mockWalletRepository.save).toHaveBeenCalledWith(mockWallet);
     });
   });
 
@@ -104,6 +111,26 @@ describe('WalletService', () => {
     });
   });
 
+  describe('getWalletById', () => {
+    it('uses TenantAwareRepository (ALS tenant scope)', async () => {
+      mockWalletRepository.findOne.mockResolvedValue(mockWallet);
+
+      const result = await service.getWalletById('wallet-1');
+
+      expect(result).toEqual(mockWallet);
+      expect(mockWalletRepository.findOne).toHaveBeenCalledWith({
+        where: { id: 'wallet-1' },
+        relations: ['user'],
+      });
+    });
+
+    it('returns null for unknown/cross-tenant id', async () => {
+      mockWalletRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.getWalletById('other-tenant-wallet')).resolves.toBeNull();
+    });
+  });
+
   describe('getAllWallets', () => {
     it('should return all wallets', async () => {
       mockWalletRepository.find.mockResolvedValue([mockWallet]);
@@ -121,11 +148,9 @@ describe('WalletService', () => {
 
   describe('getOrCreateWalletWithManager', () => {
     it('should return existing wallet if found (locked)', async () => {
-      const manager = {
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(mockWallet),
-        create: jest.fn(),
-        save: jest.fn(),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.getOrCreateWalletWithManager(manager, mockUserId);
 
@@ -146,11 +171,11 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockReturnValue(createdWallet),
         save: jest.fn().mockResolvedValue(createdWallet),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.getOrCreateWalletWithManager(manager, mockUserId);
 
@@ -172,11 +197,11 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(existingWallet),
         create: jest.fn().mockReturnValue(existingWallet),
         save: jest.fn().mockRejectedValue({ code: '23505' }),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.getOrCreateWalletWithManager(manager, mockUserId);
 
@@ -213,20 +238,15 @@ describe('WalletService', () => {
 
   describe('addPendingCommission', () => {
     it('should reject non-positive amounts', async () => {
-      const manager = {
-        queryRunner: { isTransactionActive: true },
-      } as unknown as EntityManager;
+      const manager = createTxManager();
 
       await expect(service.addPendingCommission(manager, mockUserId, 0)).rejects.toThrow(BadRequestException);
     });
 
     it('should create wallet if missing and add pending balance', async () => {
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(null),
-        create: jest.fn().mockImplementation((_entity, data) => data),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.addPendingCommission(manager, mockUserId, 25);
 
@@ -234,6 +254,8 @@ describe('WalletService', () => {
       expect(result.payableBalance).toBe(0);
       expect(result.tenantId).toBe(mockTenantId);
       expect(manager.save).toHaveBeenCalled();
+      expect(DomainEventsCollector.peekCount(manager)).toBe(1);
+      expect(mockEventBus.publish).not.toHaveBeenCalled();
     });
 
     it('should add to pending balance when wallet exists', async () => {
@@ -244,24 +266,42 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.addPendingCommission(manager, mockUserId, 5);
 
       expect(result.pendingBalance).toBe(15);
       expect(manager.save).toHaveBeenCalledWith(existing);
     });
+
+    it('collects WalletBalanceUpdatedEvent without publishing until drained', async () => {
+      const existing = createMockEmployeeWallet({
+        userId: mockUserId,
+        tenantId: mockTenantId,
+        pendingBalance: 10,
+        payableBalance: 0,
+      }) as unknown as EmployeeWallet;
+
+      const manager = createTxManager({
+        findOne: jest.fn().mockResolvedValue(existing),
+      });
+
+      await service.addPendingCommission(manager, mockUserId, 5);
+      expect(mockEventBus.publish).not.toHaveBeenCalled();
+
+      service.publishDrainedEvents(manager);
+
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(1);
+      expect(mockEventBus.publish.mock.calls[0][0]).toBeInstanceOf(WalletBalanceUpdatedEvent);
+      expect(DomainEventsCollector.peekCount(manager)).toBe(0);
+    });
   });
 
   describe('subtractPendingCommission', () => {
     it('should reject non-positive amounts', async () => {
-      const manager = {
-        queryRunner: { isTransactionActive: true },
-      } as unknown as EntityManager;
+      const manager = createTxManager();
 
       await expect(service.subtractPendingCommission(manager, mockUserId, 0)).rejects.toThrow(BadRequestException);
     });
@@ -274,11 +314,9 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.subtractPendingCommission(manager, mockUserId, 4);
       expect(result.pendingBalance).toBe(6);
@@ -292,19 +330,17 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-      } as unknown as EntityManager;
+      });
 
       await expect(service.subtractPendingCommission(manager, mockUserId, 10)).rejects.toThrow(BadRequestException);
     });
 
     it('should throw NotFoundException when wallet missing', async () => {
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(null),
-      } as unknown as EntityManager;
+      });
 
       await expect(service.subtractPendingCommission(manager, mockUserId, 5)).rejects.toThrow(NotFoundException);
     });
@@ -312,9 +348,7 @@ describe('WalletService', () => {
 
   describe('moveToPayable', () => {
     it('should reject non-positive amounts', async () => {
-      const manager = {
-        queryRunner: { isTransactionActive: true },
-      } as unknown as EntityManager;
+      const manager = createTxManager();
 
       await expect(service.moveToPayable(manager, mockUserId, 0)).rejects.toThrow(BadRequestException);
     });
@@ -327,11 +361,9 @@ describe('WalletService', () => {
         payableBalance: 0,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       await expect(service.moveToPayable(manager, mockUserId, 10)).rejects.toThrow(BadRequestException);
     });
@@ -344,11 +376,9 @@ describe('WalletService', () => {
         payableBalance: 2,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.moveToPayable(manager, mockUserId, 4);
       expect(result.pendingBalance).toBe(6);
@@ -365,11 +395,9 @@ describe('WalletService', () => {
         payableBalance: 123,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const result = await service.resetPayableBalance(manager, mockUserId);
       expect(result.payableBalance).toBe(0);
@@ -378,11 +406,9 @@ describe('WalletService', () => {
 
   describe('refundPayableBalance', () => {
     it('should return wallet without changes when refund amount is 0', async () => {
-      const manager = {
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(mockWallet),
-        create: jest.fn(),
-        save: jest.fn(),
-      } as unknown as EntityManager;
+      });
 
       const spy = jest.spyOn(service, 'getOrCreateWalletWithManager');
 
@@ -399,11 +425,9 @@ describe('WalletService', () => {
         payableBalance: 5,
       }) as unknown as EmployeeWallet;
 
-      const manager = {
-        queryRunner: { isTransactionActive: true },
+      const manager = createTxManager({
         findOne: jest.fn().mockResolvedValue(existing),
-        save: jest.fn().mockImplementation((wallet) => Promise.resolve(wallet)),
-      } as unknown as EntityManager;
+      });
 
       const loggerSpy = jest.spyOn((service as unknown as { logger: Logger }).logger, 'log');
 
@@ -411,6 +435,59 @@ describe('WalletService', () => {
 
       expect(result.payableBalance).toBe(7);
       expect(loggerSpy).toHaveBeenCalled();
+    });
+  });
+
+  describe('batchPendingCommissionUpdates', () => {
+    it('locks and updates wallets in deterministic userId order', async () => {
+      const walletA = createMockEmployeeWallet({
+        userId: 'a',
+        tenantId: mockTenantId,
+        pendingBalance: 0,
+      }) as unknown as EmployeeWallet;
+      const walletB = createMockEmployeeWallet({
+        userId: 'b',
+        tenantId: mockTenantId,
+        pendingBalance: 100,
+      }) as unknown as EmployeeWallet;
+
+      const findOne = jest.fn().mockResolvedValueOnce(walletA).mockResolvedValueOnce(walletB);
+      const manager = createTxManager({
+        findOne,
+        save: jest.fn().mockImplementation((_entity, wallets) => Promise.resolve(wallets)),
+      });
+
+      await service.batchPendingCommissionUpdates(manager, [
+        { userId: 'b', action: 'subtract', amount: 40 },
+        { userId: 'a', action: 'add', amount: 40 },
+      ]);
+
+      expect(findOne.mock.calls[0][1].where.userId).toBe('a');
+      expect(findOne.mock.calls[1][1].where.userId).toBe('b');
+      expect(walletA.pendingBalance).toBe(40);
+      expect(walletB.pendingBalance).toBe(60);
+      expect(DomainEventsCollector.peekCount(manager)).toBe(2);
+    });
+  });
+
+  describe('publish-after-commit rollback semantics', () => {
+    it('discards collected events when drain is skipped (simulates rollback)', async () => {
+      const existing = createMockEmployeeWallet({
+        userId: mockUserId,
+        tenantId: mockTenantId,
+        pendingBalance: 10,
+      }) as unknown as EmployeeWallet;
+
+      const manager = createTxManager({
+        findOne: jest.fn().mockResolvedValue(existing),
+      });
+
+      await service.addPendingCommission(manager, mockUserId, 5);
+      // Simulate TenantScopedManager catch path: drain without publish.
+      DomainEventsCollector.drain(manager);
+
+      expect(mockEventBus.publish).not.toHaveBeenCalled();
+      expect(DomainEventsCollector.peekCount(manager)).toBe(0);
     });
   });
 });

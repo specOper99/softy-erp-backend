@@ -1,16 +1,17 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { In, IsNull, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
-import { ServicePackageRepository } from '../../catalog/infrastructure/service-package.repository';
-import { StaffAvailabilitySlotRepository } from '../../hr/infrastructure/staff-availability-slot.repository';
-import { ProcessingTypeEligibilityRepository } from '../../hr/infrastructure/processing-type-eligibility.repository';
-import { ProcessingTypeRepository } from '../infrastructure/processing-type.repository';
-import { Task } from '../../tasks/domain/entities/task.entity';
-import { TaskAssigneeRepository } from '../../tasks/infrastructure/task-assignee.repository';
-import { TaskRepository } from '../../tasks/infrastructure/task.repository';
-import { UserRepository } from '../../users/infrastructure/user.repository';
+import { addDays, parseISO } from 'date-fns';
+import { DataSource, EntityManager, In, IsNull, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
+import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { ServicePackage } from '../../catalog/domain/entities/service-package.entity';
+import { calendarDateInZone } from '../../finance/domain/helpers/calendar-date.util';
+import { ProcessingTypeEligibility } from '../../hr/domain/entities/processing-type-eligibility.entity';
+import { StaffAvailabilitySlot } from '../../hr/domain/entities/staff-availability-slot.entity';
+import { User } from '../../users/domain/entities/user.entity';
 import { Booking } from '../domain/entities/booking.entity';
+import { ProcessingType } from '../domain/entities/processing-type.entity';
 import { BookingStatus } from '../domain/enums/booking-status.enum';
-import { computeBookingWindow, windowsOverlap } from '../domain/utils/booking-window.util';
+import { findBusyUserIds, getTenantTimeZone } from '../domain/utils/booking-schedule.helper';
+import { type BookingWindow, computeBookingWindow, windowsOverlap } from '../domain/utils/booking-window.util';
 
 /** Parse "HH:mm" into total minutes since midnight */
 function toMinutes(time: string): number {
@@ -24,6 +25,8 @@ interface CheckPackageStaffAvailabilityInput {
   startTime: string;
   durationMinutes?: number;
   excludeBookingId?: string;
+  /** Reads through this transaction, so the result is covered by the locks it holds. */
+  manager?: EntityManager;
 }
 
 export interface StaffAvailabilityResult {
@@ -34,8 +37,16 @@ export interface StaffAvailabilityResult {
   availableCount: number;
 }
 
-interface BusyAssignmentRecord {
-  userId: string;
+/** Every read below goes through this manager and names this tenant. */
+interface TenantScope {
+  manager: EntityManager;
+  tenantId: string;
+}
+
+interface OverlapCandidateRecord {
+  packageId: string;
+  requiredStaffCount: number | string;
+  assignedCount: number | string;
   eventDate: Date | string;
   startTime: string;
   durationMinutes: number | string;
@@ -43,21 +54,13 @@ interface BusyAssignmentRecord {
 
 @Injectable()
 export class StaffConflictService {
-  constructor(
-    private readonly servicePackageRepository: ServicePackageRepository,
-    private readonly processingTypeEligibilityRepository: ProcessingTypeEligibilityRepository,
-    private readonly userRepository: UserRepository,
-    private readonly taskAssigneeRepository: TaskAssigneeRepository,
-    private readonly taskRepository: TaskRepository,
-    private readonly availabilitySlotRepo: StaffAvailabilitySlotRepository,
-    private readonly processingTypeRepository: ProcessingTypeRepository,
-  ) {}
+  constructor(private readonly dataSource: DataSource) {}
 
   async checkPackageStaffAvailability(input: CheckPackageStaffAvailabilityInput): Promise<StaffAvailabilityResult> {
-    const servicePackage = await this.servicePackageRepository.findOne({
-      where: {
-        id: input.packageId,
-      },
+    const tenantId = TenantContextService.getTenantIdOrThrow();
+    const scope: TenantScope = { manager: input.manager ?? this.dataSource.manager, tenantId };
+    const servicePackage = await scope.manager.findOne(ServicePackage, {
+      where: { id: input.packageId, tenantId },
     });
 
     if (!servicePackage) {
@@ -76,10 +79,11 @@ export class StaffConflictService {
 
     const requiredStaffCount = servicePackage.requiredStaffCount;
     const durationMinutes = input.durationMinutes ?? servicePackage.durationMinutes;
-    const requestedWindow = computeBookingWindow(input.eventDate, input.startTime, durationMinutes);
+    const timeZone = await getTenantTimeZone(scope.manager, tenantId);
+    const requestedWindow = computeBookingWindow(input.eventDate, input.startTime, durationMinutes, timeZone);
 
-    const activeProcessingTypeIds = await this.getActiveProcessingTypeIdsForPackage(input.packageId);
-    const eligibleUserIds = await this.getEligibleActiveUserIds(activeProcessingTypeIds);
+    const activeProcessingTypeIds = await this.getActiveProcessingTypeIdsForPackage(scope, input.packageId);
+    const eligibleUserIds = await this.getEligibleActiveUserIds(scope, activeProcessingTypeIds);
     const eligibleCount = eligibleUserIds.length;
 
     if (eligibleCount < requiredStaffCount) {
@@ -94,8 +98,9 @@ export class StaffConflictService {
 
     // Further filter to staff who have an active availability slot covering the requested day/time
     const scheduledUserIds = await this.getScheduledUserIds(
+      scope,
       eligibleUserIds,
-      input.eventDate,
+      calendarDateInZone(input.eventDate, timeZone),
       input.startTime,
       durationMinutes,
     );
@@ -111,8 +116,20 @@ export class StaffConflictService {
       };
     }
 
-    const busyUserIds = await this.getBusyEligibleUserIds(scheduledUserIds, requestedWindow, input.excludeBookingId);
-    const busyCount = busyUserIds.size;
+    const busyUserIds = await findBusyUserIds(scope.manager, tenantId, {
+      userIds: scheduledUserIds,
+      window: requestedWindow,
+      timeZone,
+      excludeBookingId: input.excludeBookingId,
+    });
+    const reservedCount = await this.countReservedStaff(
+      scope,
+      scheduledUserIds,
+      requestedWindow,
+      timeZone,
+      input.excludeBookingId,
+    );
+    const busyCount = Math.min(scheduledCount, busyUserIds.size + reservedCount);
     const availableCount = Math.max(0, scheduledCount - busyCount);
 
     return {
@@ -124,9 +141,13 @@ export class StaffConflictService {
     };
   }
 
-  private async getActiveProcessingTypeIdsForPackage(packageId: string): Promise<string[]> {
-    const packageProcessingTypes = await this.processingTypeRepository.find({
+  private async getActiveProcessingTypeIdsForPackage(
+    { manager, tenantId }: TenantScope,
+    packageId: string,
+  ): Promise<string[]> {
+    const packageProcessingTypes = await manager.find(ProcessingType, {
       where: {
+        tenantId,
         packageId,
         isActive: true,
       },
@@ -139,8 +160,9 @@ export class StaffConflictService {
 
     const packagePtIds = packageProcessingTypes.map((pt) => pt.id);
 
-    const eligibilities = await this.processingTypeEligibilityRepository.find({
+    const eligibilities = await manager.find(ProcessingTypeEligibility, {
       where: {
+        tenantId,
         processingTypeId: In(packagePtIds),
       },
       select: { processingTypeId: true },
@@ -149,13 +171,17 @@ export class StaffConflictService {
     return Array.from(new Set(eligibilities.map((e) => e.processingTypeId)));
   }
 
-  private async getEligibleActiveUserIds(processingTypeIds: string[]): Promise<string[]> {
+  private async getEligibleActiveUserIds(
+    { manager, tenantId }: TenantScope,
+    processingTypeIds: string[],
+  ): Promise<string[]> {
     if (processingTypeIds.length === 0) {
       return [];
     }
 
-    const eligibilities = await this.processingTypeEligibilityRepository.find({
+    const eligibilities = await manager.find(ProcessingTypeEligibility, {
       where: {
+        tenantId,
         processingTypeId: In(processingTypeIds),
       },
       select: {
@@ -169,8 +195,9 @@ export class StaffConflictService {
       return [];
     }
 
-    const activeUsers = await this.userRepository.find({
+    const activeUsers = await manager.find(User, {
       where: {
+        tenantId,
         id: In(eligibleUserIds),
         isActive: true,
         deletedAt: IsNull(),
@@ -187,28 +214,29 @@ export class StaffConflictService {
    * Filter eligible user IDs to those who have an active availability slot on the
    * target day-of-week that fully covers the booking time window.
    *
-   * Uses the raw startTime string (e.g. "10:00") and durationMinutes directly so
+   * `eventDay` is the calendar day in the tenant's timezone. Uses the raw startTime string (e.g. "10:00") and durationMinutes directly so
    * the comparison stays in local-clock minutes and is unaffected by server timezone.
    * Falls back to all eligibleUserIds when no slots are configured (backward-compatible).
    */
   private async getScheduledUserIds(
+    { manager, tenantId }: TenantScope,
     eligibleUserIds: string[],
-    eventDate: Date,
+    eventDay: string,
     startTime: string,
     durationMinutes: number,
   ): Promise<string[]> {
     if (eligibleUserIds.length === 0) return [];
 
-    const dayOfWeek = eventDate.getUTCDay();
-    const eventDateOnly = new Date(
-      Date.UTC(eventDate.getUTCFullYear(), eventDate.getUTCMonth(), eventDate.getUTCDate()),
-    );
+    // Server-local midnight: TypeORM writes a `date` parameter from the Date's local fields.
+    const eventDateOnly = parseISO(eventDay);
+    const dayOfWeek = eventDateOnly.getDay();
 
     // Find slots for eligible staff on the matching day that are active for eventDate
-    const slots = await this.availabilitySlotRepo.find({
+    const slots = await manager.find(StaffAvailabilitySlot, {
       where: [
         // Open-ended slots
         {
+          tenantId,
           userId: In(eligibleUserIds),
           dayOfWeek,
           effectiveFrom: LessThanOrEqual(eventDateOnly),
@@ -216,6 +244,7 @@ export class StaffConflictService {
         },
         // Bounded slots
         {
+          tenantId,
           userId: In(eligibleUserIds),
           dayOfWeek,
           effectiveFrom: LessThanOrEqual(eventDateOnly),
@@ -258,83 +287,92 @@ export class StaffConflictService {
     return Array.from(scheduledSet);
   }
 
-  private async getBusyEligibleUserIds(
-    eligibleUserIds: string[],
-    requestedWindow: { start: Date; end: Date },
+  /**
+   * Staff that overlapping CONFIRMED bookings still need but have nobody assigned for. A booking only counts when
+   * its package can draw on `staffIds`. It is counted in full even if other staff could cover it, so this can refuse
+   * a slot that would just fit; assigning the staff, or the admin override, settles it.
+   */
+  private async countReservedStaff(
+    scope: TenantScope,
+    staffIds: string[],
+    requestedWindow: BookingWindow,
+    timeZone: string,
     excludeBookingId?: string,
-  ): Promise<Set<string>> {
-    if (eligibleUserIds.length === 0) {
-      return new Set();
+  ): Promise<number> {
+    const query = scope.manager
+      .createQueryBuilder(Booking, 'booking')
+      .innerJoin(
+        ServicePackage,
+        'servicePackage',
+        'servicePackage.id = booking.packageId AND servicePackage.tenantId = booking.tenantId',
+      )
+      .where('booking.tenantId = :tenantId', { tenantId: scope.tenantId })
+      .andWhere('booking.deletedAt IS NULL')
+      .andWhere('booking.status = :bookingStatus', { bookingStatus: BookingStatus.CONFIRMED })
+      .andWhere('booking.startTime IS NOT NULL')
+      .andWhere('booking.durationMinutes > 0')
+      .andWhere('servicePackage.skipStaffCheck = false')
+      // Coarse bounds only (an event's date and its start can be a day apart); the exact test is below.
+      .andWhere('booking.eventDate < :latest', { latest: addDays<Date>(requestedWindow.end, 2) })
+      .andWhere("booking.eventDate + booking.durationMinutes * INTERVAL '1 minute' > :earliest", {
+        earliest: addDays<Date>(requestedWindow.start, -2),
+      })
+      .select('booking.packageId', 'packageId')
+      .addSelect('servicePackage.requiredStaffCount', 'requiredStaffCount')
+      .addSelect('booking.eventDate', 'eventDate')
+      .addSelect('booking.startTime', 'startTime')
+      .addSelect('booking.durationMinutes', 'durationMinutes')
+      .addSelect(
+        `(SELECT COUNT(DISTINCT assigned.user_id) FROM (
+            SELECT ta.user_id FROM task_assignees ta
+              INNER JOIN tasks t ON t.id = ta.task_id AND t.tenant_id = ta.tenant_id
+              WHERE t.booking_id = booking.id AND t.tenant_id = booking.tenant_id AND t.deleted_at IS NULL
+            UNION
+            SELECT t.assigned_user_id FROM tasks t
+              WHERE t.booking_id = booking.id AND t.tenant_id = booking.tenant_id AND t.deleted_at IS NULL
+                AND t.assigned_user_id IS NOT NULL
+          ) assigned)`,
+        'assignedCount',
+      );
+    if (excludeBookingId) {
+      query.andWhere('booking.id != :excludeBookingId', { excludeBookingId });
     }
 
-    const [taskAssigneeAssignments, legacyAssignments] = await Promise.all([
-      this.getTaskAssigneeAssignments(eligibleUserIds, excludeBookingId),
-      this.getLegacyAssignments(eligibleUserIds, excludeBookingId),
-    ]);
-
-    const busyUserIds = new Set<string>();
-
-    for (const assignment of [...taskAssigneeAssignments, ...legacyAssignments]) {
-      const assignmentWindow = computeBookingWindow(
-        new Date(assignment.eventDate),
-        assignment.startTime,
-        Number(assignment.durationMinutes),
+    const overlapping: Array<{ window: BookingWindow; packageId: string; unfilled: number }> = [];
+    for (const row of await query.getRawMany<OverlapCandidateRecord>()) {
+      const window = computeBookingWindow(
+        new Date(row.eventDate),
+        row.startTime,
+        Number(row.durationMinutes),
+        timeZone,
       );
-
-      if (windowsOverlap(requestedWindow, assignmentWindow)) {
-        busyUserIds.add(assignment.userId);
+      const unfilled = Number(row.requiredStaffCount) - Number(row.assignedCount);
+      if (unfilled > 0 && windowsOverlap(requestedWindow, window)) {
+        overlapping.push({ window, packageId: row.packageId, unfilled });
       }
     }
 
-    return busyUserIds;
-  }
-
-  private getTaskAssigneeAssignments(
-    eligibleUserIds: string[],
-    excludeBookingId?: string,
-  ): Promise<BusyAssignmentRecord[]> {
-    const query = this.taskAssigneeRepository
-      .createQueryBuilder('taskAssignee')
-      .innerJoin(Task, 'task', 'task.id = taskAssignee.taskId AND task.tenantId = taskAssignee.tenantId')
-      .innerJoin(Booking, 'booking', 'booking.id = task.bookingId AND booking.tenantId = task.tenantId')
-      .andWhere('taskAssignee.userId IN (:...eligibleUserIds)', { eligibleUserIds })
-      .andWhere('task.deletedAt IS NULL')
-      .andWhere('booking.deletedAt IS NULL')
-      .andWhere('booking.status = :bookingStatus', { bookingStatus: BookingStatus.CONFIRMED })
-      .andWhere('booking.startTime IS NOT NULL')
-      .andWhere('booking.durationMinutes > 0')
-      .select('taskAssignee.userId', 'userId')
-      .addSelect('booking.eventDate', 'eventDate')
-      .addSelect('booking.startTime', 'startTime')
-      .addSelect('booking.durationMinutes', 'durationMinutes');
-
-    if (excludeBookingId) {
-      query.andWhere('booking.id != :excludeBookingId', { excludeBookingId });
+    const staff = new Set(staffIds);
+    const drawsOnStaff = new Map<string, boolean>();
+    for (const packageId of new Set(overlapping.map((booking) => booking.packageId))) {
+      const packageStaff = await this.getEligibleActiveUserIds(
+        scope,
+        await this.getActiveProcessingTypeIdsForPackage(scope, packageId),
+      );
+      drawsOnStaff.set(
+        packageId,
+        packageStaff.some((userId) => staff.has(userId)),
+      );
     }
 
-    return query.getRawMany<BusyAssignmentRecord>();
-  }
-
-  private getLegacyAssignments(eligibleUserIds: string[], excludeBookingId?: string): Promise<BusyAssignmentRecord[]> {
-    const query = this.taskRepository
-      .createQueryBuilder('task')
-      .innerJoin(Booking, 'booking', 'booking.id = task.bookingId AND booking.tenantId = task.tenantId')
-      .andWhere('task.assignedUserId IS NOT NULL')
-      .andWhere('task.assignedUserId IN (:...eligibleUserIds)', { eligibleUserIds })
-      .andWhere('task.deletedAt IS NULL')
-      .andWhere('booking.deletedAt IS NULL')
-      .andWhere('booking.status = :bookingStatus', { bookingStatus: BookingStatus.CONFIRMED })
-      .andWhere('booking.startTime IS NOT NULL')
-      .andWhere('booking.durationMinutes > 0')
-      .select('task.assignedUserId', 'userId')
-      .addSelect('booking.eventDate', 'eventDate')
-      .addSelect('booking.startTime', 'startTime')
-      .addSelect('booking.durationMinutes', 'durationMinutes');
-
-    if (excludeBookingId) {
-      query.andWhere('booking.id != :excludeBookingId', { excludeBookingId });
-    }
-
-    return query.getRawMany<BusyAssignmentRecord>();
+    // Bookings that follow each other can share the same person, so take the busiest moment and not the sum.
+    const competing = overlapping.filter((booking) => drawsOnStaff.get(booking.packageId));
+    return competing.reduce((peak, { window: { start } }) => {
+      const moment = start > requestedWindow.start ? start : requestedWindow.start;
+      const needed = competing
+        .filter(({ window }) => window.start <= moment && moment < window.end)
+        .reduce((sum, { unfilled }) => sum + unfilled, 0);
+      return Math.max(peak, needed);
+    }, 0);
   }
 }

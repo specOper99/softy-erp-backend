@@ -2,9 +2,11 @@ import type { ExecutionContext } from '@nestjs/common';
 import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
+import { JwtService } from '@nestjs/jwt';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { CacheUtilsService } from '../cache/cache-utils.service';
+import { TenantContextService } from '../services/tenant-context.service';
 import { IpRateLimitGuard } from './ip-rate-limit.guard';
 
 describe('IpRateLimitGuard', () => {
@@ -38,6 +40,7 @@ describe('IpRateLimitGuard', () => {
   };
 
   beforeEach(async () => {
+    mockConfigService.get.mockImplementation(defaultConfigGet);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         IpRateLimitGuard,
@@ -54,7 +57,6 @@ describe('IpRateLimitGuard', () => {
     mockCacheService.set.mockResolvedValue(undefined);
     mockCacheService.increment.mockReset();
     mockCacheService.increment.mockResolvedValue(1);
-    mockConfigService.get.mockImplementation(defaultConfigGet);
   });
 
   it('should be defined', () => {
@@ -178,6 +180,47 @@ describe('IpRateLimitGuard', () => {
     expect(mockCacheService.increment).toHaveBeenCalledWith('ip_rate:203.0.113.5', expect.any(Number));
   });
 
+  describe('who is counted', () => {
+    const contextFor = (request: Record<string, unknown>) =>
+      ({
+        getHandler: () => contextFor,
+        getClass: () => IpRateLimitGuard,
+        switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ setHeader: jest.fn() }) }),
+      }) as unknown as ExecutionContext;
+    const officeRequest = (authorization?: string) => ({
+      ip: '203.0.113.7',
+      headers: authorization ? { authorization } : {},
+      socket: { remoteAddress: '203.0.113.7' },
+    });
+
+    it('counts signed-in studio users separately behind one office IP', async () => {
+      for (const userId of ['user-1', 'user-2']) {
+        await TenantContextService.runWithUser('tenant-1', userId, () =>
+          guard.canActivate(contextFor(officeRequest())),
+        );
+      }
+      expect(mockCacheService.increment.mock.calls.map(([key]) => key as string)).toEqual([
+        'ip_rate:user:user-1',
+        'ip_rate:user:user-2',
+      ]);
+    });
+
+    it('counts platform admins by verified token, and forged tokens by IP', async () => {
+      mockConfigService.get.mockImplementation((key: string) =>
+        key === 'PLATFORM_JWT_SECRET' ? 'platform-test-secret' : defaultConfigGet(key),
+      );
+      const sign = (secret: string) => new JwtService({}).sign({ sub: 'p1' }, { secret, audience: 'platform' });
+
+      await guard.canActivate(contextFor(officeRequest(`Bearer ${sign('platform-test-secret')}`)));
+      await guard.canActivate(contextFor(officeRequest(`Bearer ${sign('forged')}`)));
+
+      expect(mockCacheService.increment.mock.calls.map(([key]) => key as string)).toEqual([
+        'ip_rate:user:platform:p1',
+        'ip_rate:203.0.113.7',
+      ]);
+    });
+  });
+
   it('should block request if hard limit exceeded', async () => {
     mockCacheService.increment.mockResolvedValue(101);
     const context = createMockContext('127.0.0.1');
@@ -210,7 +253,7 @@ describe('IpRateLimitGuard', () => {
             headers: {},
             socket: { remoteAddress: null },
             user: userId ? { id: userId } : undefined,
-            cookies: cookies || {},
+            cookies: cookies ?? {},
           }),
           getResponse: () => ({
             setHeader: mockSetHeader,

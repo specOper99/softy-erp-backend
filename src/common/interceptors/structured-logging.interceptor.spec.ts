@@ -1,8 +1,9 @@
 import type { CallHandler, ExecutionContext } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
-import { of, throwError } from 'rxjs';
+import { firstValueFrom, of, throwError } from 'rxjs';
 import { TenantContextService } from '../services/tenant-context.service';
 import { StructuredLoggingInterceptor } from './structured-logging.interceptor';
 
@@ -59,28 +60,42 @@ describe('StructuredLoggingInterceptor', () => {
   });
 
   describe('intercept', () => {
-    it('should log successful request', (done) => {
+    function httpContext(request: object): ExecutionContext {
+      return {
+        switchToHttp: jest.fn().mockReturnValue({
+          getRequest: () => request,
+          getResponse: () => mockResponse,
+        }),
+      } as unknown as ExecutionContext;
+    }
+
+    it('should log successful request', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
       const mockCallHandler: CallHandler = {
         handle: () => of({ data: 'test' }),
       };
 
-      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
-        complete: () => done(),
+      await expect(firstValueFrom(interceptor.intercept(mockExecutionContext, mockCallHandler))).resolves.toEqual({
+        data: 'test',
       });
+      expect(logSpy).toHaveBeenCalled();
     });
 
-    it('should log error request', (done) => {
+    it('should log error request', async () => {
+      const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
       const error = new Error('Test error');
       const mockCallHandler: CallHandler = {
         handle: () => throwError(() => error),
       };
 
-      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
-        error: () => done(),
-      });
+      await expect(firstValueFrom(interceptor.intercept(mockExecutionContext, mockCallHandler))).rejects.toThrow(
+        'Test error',
+      );
+      expect(errorSpy).toHaveBeenCalled();
     });
 
-    it('should handle array correlation id header', (done) => {
+    it('should handle array correlation id header', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
       const requestWithArrayHeader = {
         ...mockRequest,
         headers: {
@@ -88,46 +103,38 @@ describe('StructuredLoggingInterceptor', () => {
           'x-correlation-id': ['id1', 'id2'],
         },
       };
-
-      const contextWithArray = {
-        switchToHttp: jest.fn().mockReturnValue({
-          getRequest: () => requestWithArrayHeader,
-          getResponse: () => mockResponse,
-        }),
-      } as unknown as ExecutionContext;
-
       const mockCallHandler: CallHandler = {
         handle: () => of({ data: 'test' }),
       };
 
-      interceptor.intercept(contextWithArray, mockCallHandler).subscribe({
-        complete: () => done(),
-      });
+      await expect(
+        firstValueFrom(interceptor.intercept(httpContext(requestWithArrayHeader), mockCallHandler)),
+      ).resolves.toEqual({ data: 'test' });
+      expect(logSpy).toHaveBeenCalled();
+      const payload = String(logSpy.mock.calls[0]?.[0] ?? '');
+      expect(payload).toContain('id1');
     });
 
-    it('should handle missing user', (done) => {
+    it('should handle missing user', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
       const requestWithoutUser = {
         ...mockRequest,
         user: undefined,
       };
-
-      const contextWithoutUser = {
-        switchToHttp: jest.fn().mockReturnValue({
-          getRequest: () => requestWithoutUser,
-          getResponse: () => mockResponse,
-        }),
-      } as unknown as ExecutionContext;
-
       const mockCallHandler: CallHandler = {
         handle: () => of({ data: 'test' }),
       };
 
-      interceptor.intercept(contextWithoutUser, mockCallHandler).subscribe({
-        complete: () => done(),
-      });
+      await expect(
+        firstValueFrom(interceptor.intercept(httpContext(requestWithoutUser), mockCallHandler)),
+      ).resolves.toEqual({ data: 'test' });
+      expect(logSpy).toHaveBeenCalled();
+      const payload = String(logSpy.mock.calls[0]?.[0] ?? '');
+      expect(payload).not.toContain('"userId"');
     });
 
-    it('should handle x-forwarded-for header', (done) => {
+    it('should handle x-forwarded-for header', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
       const requestWithForwardedFor = {
         ...mockRequest,
         headers: {
@@ -135,42 +142,43 @@ describe('StructuredLoggingInterceptor', () => {
           'x-forwarded-for': '192.168.1.1, 10.0.0.1',
         },
       };
-
-      const contextWithForwarded = {
-        switchToHttp: jest.fn().mockReturnValue({
-          getRequest: () => requestWithForwardedFor,
-          getResponse: () => mockResponse,
-        }),
-      } as unknown as ExecutionContext;
-
       const mockCallHandler: CallHandler = {
         handle: () => of({ data: 'test' }),
       };
 
-      interceptor.intercept(contextWithForwarded, mockCallHandler).subscribe({
-        complete: () => done(),
-      });
+      await expect(
+        firstValueFrom(interceptor.intercept(httpContext(requestWithForwardedFor), mockCallHandler)),
+      ).resolves.toEqual({ data: 'test' });
+      expect(logSpy).toHaveBeenCalled();
     });
 
-    it('should handle non-Error exceptions', (done) => {
+    it('should handle non-Error exceptions', async () => {
+      const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
       const mockCallHandler: CallHandler = {
         handle: () => throwError(() => 'String error'),
       };
 
-      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
-        error: () => done(),
-      });
+      await expect(firstValueFrom(interceptor.intercept(mockExecutionContext, mockCallHandler))).rejects.toBe(
+        'String error',
+      );
+      expect(errorSpy).toHaveBeenCalled();
+      const payload = String(errorSpy.mock.calls[0]?.[0] ?? '');
+      expect(payload).toContain('String error');
     });
 
-    it('should handle error with status property', (done) => {
+    it('should handle error with status property', async () => {
+      const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
       const errorWithStatus = { status: 400, message: 'Bad request' };
       const mockCallHandler: CallHandler = {
         handle: () => throwError(() => errorWithStatus),
       };
 
-      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
-        error: () => done(),
-      });
+      await expect(firstValueFrom(interceptor.intercept(mockExecutionContext, mockCallHandler))).rejects.toEqual(
+        errorWithStatus,
+      );
+      expect(errorSpy).toHaveBeenCalled();
+      const payload = String(errorSpy.mock.calls[0]?.[0] ?? '');
+      expect(payload).toContain('"statusCode":400');
     });
   });
 });

@@ -11,6 +11,7 @@
   "serialization_error": "فشل تسلسل البيانات",
   "message_unavailable": "حدث خطأ ما. يرجى المحاولة مرة أخرى.",
   "repository_not_provided": "لم يتم تكوين الوصول إلى المستودع",
+  "soft_delete_unsupported": "الحذف الناعم غير مدعوم لهذا الكيان",
   "unsafe_tenant_query": "استعلام مستأجر غير صالح",
   "invalid_tenant_query_parameters": "معاملات استعلام المستأجر غير صالحة",
   "too_many_ids": "عدد كبير جداً من المعرفات في الطلب",

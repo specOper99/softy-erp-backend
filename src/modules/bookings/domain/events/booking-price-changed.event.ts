@@ -1,7 +1,5 @@
-import type { IEvent } from '@nestjs/cqrs';
-
 /** Separate from BookingUpdatedEvent so financial reconciliation runs only on price/tax changes. */
-export class BookingPriceChangedEvent implements IEvent {
+export class BookingPriceChangedEvent {
   constructor(
     public readonly bookingId: string,
     public readonly tenantId: string,

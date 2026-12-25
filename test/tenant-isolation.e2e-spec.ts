@@ -14,21 +14,8 @@
  */
 
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
-
-// Mock ThrottlerGuard
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
+import { createE2eApp } from './utils/create-e2e-app';
 
 describe('Tenant Isolation (E2E)', () => {
   let app: INestApplication;
@@ -73,33 +60,7 @@ describe('Tenant Isolation (E2E)', () => {
   };
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        sendMagicLink: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
   });
 
   afterAll(async () => {
@@ -193,11 +154,9 @@ describe('Tenant Isolation (E2E)', () => {
         .expect(200);
 
       // Verify all packages belong to Tenant A
-      const packages = getPackagesArray(res);
-      expect(packages).toBeInstanceOf(Array);
-      (packages as { name: string }[]).forEach((pkg) => {
-        expect(pkg.name).not.toBe('Tenant B Package');
-      });
+      const names = (getPackagesArray(res) as { name: string }[]).map(({ name }) => name);
+      expect(names).toContain('Tenant A Package');
+      expect(names).not.toContain('Tenant B Package');
     });
 
     it('GET /packages/:id should return 404 for other tenant package', async () => {
@@ -318,10 +277,9 @@ describe('Tenant Isolation (E2E)', () => {
         .expect(200);
 
       // All returned packages should belong to Tenant A
-      const packagesA = getPackagesArray(resA);
-      (packagesA as { name: string }[]).forEach((pkg) => {
-        expect(pkg.name).not.toBe('Tenant B Package');
-      });
+      const names = (getPackagesArray(resA) as { name: string }[]).map(({ name }) => name);
+      expect(names).toContain('Tenant A Package');
+      expect(names).not.toContain('Tenant B Package');
     });
 
     it('Should NOT allow access when subdomain mismatches JWT tenant', async () => {

@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { UpdateNotificationPreferenceDto } from '../api/dto/notification-preference.dto';
 import { NotificationPreference } from '../domain/entities/notification-preference.entity';
-import { NotificationType } from '../domain/enums/notification.enum';
+import { NotificationFrequency, NotificationType } from '../domain/enums/notification.enum';
 import { NotificationPreferenceRepository } from '../infrastructure/notification-preference.repository';
 
 @Injectable()
@@ -10,8 +10,7 @@ export class NotificationPreferencesService {
 
   async getUserPreferences(userId: string): Promise<NotificationPreference[]> {
     const preferences = await this.preferenceRepo.find({ where: { userId }, take: 100 });
-
-    return preferences;
+    return preferences.map((preference) => this.withoutDigest(preference));
   }
 
   async updatePreferences(userId: string, updates: UpdateNotificationPreferenceDto[]) {
@@ -33,9 +32,17 @@ export class NotificationPreferencesService {
       if (update.inAppEnabled !== undefined) pref.inAppEnabled = update.inAppEnabled;
       if (update.frequency !== undefined) pref.frequency = update.frequency;
 
-      results.push(await this.preferenceRepo.save(pref));
+      results.push(await this.preferenceRepo.save(this.withoutDigest(pref)));
     }
     return results;
+  }
+
+  /** Nothing sends digests, so a stored DAILY_DIGEST has always meant: at once. */
+  private withoutDigest(preference: NotificationPreference): NotificationPreference {
+    if (preference.frequency === NotificationFrequency.DAILY_DIGEST) {
+      preference.frequency = NotificationFrequency.IMMEDIATE;
+    }
+    return preference;
   }
 
   async getPreference(userId: string, type: NotificationType): Promise<NotificationPreference | null> {

@@ -9,6 +9,7 @@
  * - Token-based release prevents accidental unlock by wrong holder
  * - Lua scripts for atomic operations
  * - Automatic retry with exponential backoff
+ * - withLock renews the lock while its work runs and signals when it is lost
  * - Works across multiple server instances and database replicas
  */
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
@@ -90,7 +91,8 @@ export class DistributedLockService implements OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    await this.redis.quit();
+    // quit() rejects while Redis is unreachable; that must not stop the rest of the shutdown.
+    await this.redis.quit().catch(() => this.redis.disconnect());
   }
 
   /**
@@ -103,7 +105,7 @@ export class DistributedLockService implements OnModuleDestroy {
    * @param options - Lock options (ttl, maxRetries, retryDelay)
    * @returns LockResult with acquired flag and lock token
    */
-  async acquire(resource: string, options: LockOptions = {}): Promise<LockResult> {
+  async acquire(resource: string, options?: LockOptions): Promise<LockResult> {
     const { ttl } = { ...DEFAULT_OPTIONS, ...options };
     const lockKey = `lock:${resource}`;
     const lockToken = randomBytes(16).toString('hex');
@@ -192,7 +194,7 @@ export class DistributedLockService implements OnModuleDestroy {
    * @param options - Lock options
    * @returns LockResult or null if all retries failed
    */
-  async acquireWithRetry(resource: string, options: LockOptions = {}): Promise<LockResult | null> {
+  async acquireWithRetry(resource: string, options?: LockOptions): Promise<LockResult | null> {
     const { maxRetries, retryDelay, ttl } = { ...DEFAULT_OPTIONS, ...options };
     // totalAttempts = 1 initial attempt + maxRetries retries.
     // Math.max ensures at least 1 attempt even when maxRetries is 0.
@@ -219,27 +221,63 @@ export class DistributedLockService implements OnModuleDestroy {
   /**
    * Execute a function within a distributed lock.
    *
-   * Automatically acquires the lock before execution and releases
-   * it after completion (even on error).
+   * Automatically acquires the lock before execution, renews it while the
+   * function runs, and releases it after completion (even on error).
+   *
+   * The signal aborts when the lock is lost: another instance may then be doing
+   * the same work, so a function that is not safe to run twice must stop.
    *
    * @param resource - Unique identifier for the resource to lock
    * @param fn - Async function to execute while holding the lock
    * @param options - Lock options
    * @returns Result of the function, or null if lock couldn't be acquired
    */
-  async withLock<T>(resource: string, fn: () => Promise<T>, options: LockOptions = {}): Promise<T | null> {
+  async withLock<T>(
+    resource: string,
+    fn: (signal: AbortSignal) => Promise<T>,
+    options?: LockOptions,
+  ): Promise<T | null> {
     const lock = await this.acquireWithRetry(resource, options);
 
     if (!lock) {
       return null;
     }
 
+    const lost = new AbortController();
+    const stopRenewing = this.keepAlive(resource, lock.lockToken, options?.ttl ?? DEFAULT_OPTIONS.ttl, lost);
     try {
-      return await fn();
+      return await fn(lost.signal);
     } finally {
+      stopRenewing();
       // Do not let a Redis release failure propagate — the lock will expire via TTL.
       await this.release(resource, lock.lockToken);
     }
+  }
+
+  /** Renews the lock at a third of its TTL; aborts `lost` once it is gone or can no longer be renewed in time. */
+  private keepAlive(resource: string, lockToken: string, ttl: number, lost: AbortController): () => void {
+    const interval = Math.max(1, Math.floor(ttl / 3));
+    let expiresAt = Date.now() + ttl;
+
+    const renew = async (): Promise<void> => {
+      const sentAt = Date.now();
+      let held: boolean;
+      try {
+        held = await this.extend(resource, lockToken, ttl);
+        if (held) expiresAt = sentAt + ttl;
+      } catch (error: unknown) {
+        this.logger.warn(`Could not renew lock for ${resource} (Redis error): ${toErrorMessage(error)}`);
+        held = Date.now() + interval < expiresAt;
+      }
+      if (!held) {
+        clearInterval(timer);
+        lost.abort();
+      }
+    };
+
+    const timer = setInterval(() => void renew(), interval);
+    timer.unref();
+    return () => clearInterval(timer);
   }
 
   /**

@@ -8,15 +8,11 @@ import { ClientsModule } from '../clients/clients.module';
 import { FinanceModule } from '../finance/finance.module';
 import { ProcessingTypeEligibility } from '../hr/domain/entities/processing-type-eligibility.entity';
 import { StaffAvailabilitySlot } from '../hr/domain/entities/staff-availability-slot.entity';
-import { ProcessingTypeEligibilityRepository } from '../hr/infrastructure/processing-type-eligibility.repository';
-import { StaffAvailabilitySlotRepository } from '../hr/infrastructure/staff-availability-slot.repository';
 import { MailModule } from '../mail/mail.module';
 import { MetricsModule } from '../metrics/metrics.module';
 import { TaskAssignee } from '../tasks/domain/entities/task-assignee.entity';
 import { Task } from '../tasks/domain/entities/task.entity';
-import { TaskAssigneeRepository } from '../tasks/infrastructure/task-assignee.repository';
 import { User } from '../users/domain/entities/user.entity';
-import { UserRepository } from '../users/infrastructure/user.repository';
 import { BookingIntakeController } from './api/booking-intake.controller';
 import { BookingsController } from './api/bookings.controller';
 import { ProcessingTypesController } from './api/processing-types.controller';
@@ -78,10 +74,6 @@ import { StaffConflictService } from './application/staff-conflict.service';
     ExportService,
     BookingRepository,
     ProcessingTypeRepository,
-    UserRepository,
-    TaskAssigneeRepository,
-    ProcessingTypeEligibilityRepository,
-    StaffAvailabilitySlotRepository,
     StaffConflictService,
     BookingCompletionHandler,
     ProcessingTypeService,

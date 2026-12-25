@@ -94,7 +94,10 @@ export interface PaymentReceiptEmailData {
   paymentMethod: string;
   reference: string;
   totalPrice: number;
+  /** Running total for the booking, including this payment. */
   amountPaid: number;
+  /** Defaults to now. */
+  paidAt?: Date;
 }
 
 export interface BookingRescheduledStaffEmailData {

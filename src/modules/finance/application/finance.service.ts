@@ -1,14 +1,27 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
 import Decimal from 'decimal.js';
 import type { Response } from 'express';
-import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, QueryFailedError, SelectQueryBuilder } from 'typeorm';
 import { ExportService } from '../../../common/services/export.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { streamQueryRows } from '../../../common/utils/query-stream.util';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
 import { MathUtils } from '../../../common/utils/math.utils';
 
+import {
+  BOOKING_AMOUNT_PAID_SYNC_PORT,
+  type BookingAmountPaidSyncPort,
+} from '../../bookings/application/ports/booking-amount-paid-sync.port';
 import { Booking } from '../../bookings/domain/entities/booking.entity';
+import { BookingStatus } from '../../bookings/domain/enums/booking-status.enum';
 import { TenantsService } from '../../tenants/application/tenants.service';
 import { CreateTransactionDto, TransactionCursorQueryDto, TransactionFilterDto } from '../api/dto';
 import { Transaction } from '../domain/entities/transaction.entity';
@@ -16,13 +29,16 @@ import { Currency } from '../domain/enums/currency.enum';
 import { TransactionType } from '../domain/enums/transaction-type.enum';
 import { TransactionCreatedEvent } from '../domain/events/transaction-created.event';
 import { TransactionRepository } from '../infrastructure/transaction.repository';
+import { resolveRangeEnd, resolveRangeStart, resolveTimeZone } from '../domain/helpers/calendar-date.util';
+import { LEDGER_SUM_SQL, ledgerTotalsFromSums, type LedgerSumsRaw } from '../domain/helpers/ledger-totals.util';
 import { allowsNegativeIncomeForRefundOrReversal } from '../domain/helpers/transaction-rule.util';
 import { CurrencyService } from './currency.service';
 import { FinancialReportService } from './financial-report.service';
+import type { FinancePostingPort } from './ports/finance-posting.port';
 import { WalletService } from './wallet.service';
 
 @Injectable()
-export class FinanceService {
+export class FinanceService implements FinancePostingPort {
   constructor(
     private readonly transactionRepository: TransactionRepository,
     private readonly currencyService: CurrencyService,
@@ -32,19 +48,21 @@ export class FinanceService {
     private readonly walletService: WalletService,
     private readonly financialReportService: FinancialReportService,
     private readonly eventBus: EventBus,
+    @Optional()
+    @Inject(BOOKING_AMOUNT_PAID_SYNC_PORT)
+    private readonly bookingAmountPaidSync: BookingAmountPaidSyncPort | null,
   ) {}
 
   // Transaction Methods
+  /** Manual ledger entry. */
   async createTransaction(dto: CreateTransactionDto): Promise<Transaction> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-    return this.createTransactionInternal(tenantId, dto);
-  }
 
-  async createSystemTransaction(tenantId: string, dto: CreateTransactionDto): Promise<Transaction> {
-    return this.createTransactionInternal(tenantId, dto);
-  }
+    // Only the booking's own payment and refund endpoints keep its amountPaid and invoice in step.
+    if (dto.bookingId && (dto.type === TransactionType.INCOME || dto.type === TransactionType.REFUND)) {
+      throw new BadRequestException('finance.booking_payment_requires_booking_endpoint');
+    }
 
-  private async createTransactionInternal(tenantId: string, dto: CreateTransactionDto): Promise<Transaction> {
     const preparedData = await this.validateAndPrepareTransactionData(tenantId, {
       type: dto.type,
       amount: dto.amount,
@@ -60,13 +78,14 @@ export class FinanceService {
       transactionDate: new Date(dto.transactionDate),
     });
 
-    const transaction = this.transactionRepository.create(preparedData);
-    const savedTransaction = await this.transactionRepository.save(transaction);
+    // Persist inside a DB transaction so a mid-write failure cannot leave a
+    // partial ledger row. CQRS publish + cache invalidation run only after commit.
+    const savedTransaction = await this.dataSource.transaction(async (manager) => {
+      const transaction = manager.create(Transaction, preparedData);
+      return manager.save(transaction);
+    });
 
-    this.publishTransactionCreatedEvent(tenantId, savedTransaction);
-
-    // Invalidate financial report caches (data has changed)
-    await this.financialReportService.invalidateReportCaches(tenantId);
+    await this.notifyTransactionCreated(savedTransaction);
 
     return savedTransaction;
   }
@@ -200,7 +219,9 @@ export class FinanceService {
     data: {
       type: TransactionType;
       amount: number;
+      currency?: Currency;
       category?: string;
+      department?: string;
       bookingId?: string;
       taskId?: string;
       payoutId?: string;
@@ -268,6 +289,8 @@ export class FinanceService {
 
   /**
    * Transfers pending commission between users with deadlock prevention.
+   * Uses a single batch wallet update (sorted lock order) instead of a serial loop.
+   * WalletBalanceUpdatedEvent(s) are collected for publish-after-commit by the outer TX.
    */
   async transferPendingCommission(
     manager: EntityManager,
@@ -277,36 +300,17 @@ export class FinanceService {
   ): Promise<void> {
     if (commissionAmount <= 0) return;
 
-    // Fix: Deadlock Prevention.
-    // We must acquire locks on the wallets in a deterministic order.
-    // We'll create a list of updates to perform, sort them by userId, and execute.
-
-    interface WalletUpdate {
-      userId: string;
-      action: 'subtract' | 'add';
-    }
-
-    const updates: WalletUpdate[] = [];
+    const updates: Array<{ userId: string; action: 'subtract' | 'add'; amount: number }> = [];
 
     if (oldUserId && oldUserId !== newUserId) {
-      updates.push({ userId: oldUserId, action: 'subtract' });
+      updates.push({ userId: oldUserId, action: 'subtract', amount: commissionAmount });
     }
 
     if (newUserId) {
-      updates.push({ userId: newUserId, action: 'add' });
+      updates.push({ userId: newUserId, action: 'add', amount: commissionAmount });
     }
 
-    // Sort by userId to ensure deterministic locking order
-    updates.sort((a, b) => a.userId.localeCompare(b.userId));
-
-    // Execute updates in order
-    for (const update of updates) {
-      if (update.action === 'subtract') {
-        await this.walletService.subtractPendingCommission(manager, update.userId, commissionAmount);
-      } else {
-        await this.walletService.addPendingCommission(manager, update.userId, commissionAmount);
-      }
-    }
+    await this.walletService.batchPendingCommissionUpdates(manager, updates);
   }
 
   async findTransactionsByBookingId(bookingId: string, tenantId: string): Promise<Transaction[]> {
@@ -318,6 +322,24 @@ export class FinanceService {
       .getMany();
   }
 
+  /** Either end of the range may be left out. */
+  private async applyDateRange(
+    qb: SelectQueryBuilder<Transaction>,
+    tenantId: string,
+    { startDate, endDate }: { startDate?: string; endDate?: string },
+  ): Promise<void> {
+    if (!startDate && !endDate) return;
+
+    const { timezone } = await this.tenantsService.findOne(tenantId);
+    const timeZone = resolveTimeZone(timezone);
+    if (startDate) {
+      qb.andWhere('t.transactionDate >= :start', { start: resolveRangeStart(startDate, timeZone) });
+    }
+    if (endDate) {
+      qb.andWhere('t.transactionDate < :end', { end: resolveRangeEnd(endDate, timeZone) });
+    }
+  }
+
   async findAllTransactions(filter?: TransactionFilterDto): Promise<Transaction[]> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const queryBuilder = this.transactionRepository.createQueryBuilder('t');
@@ -327,12 +349,7 @@ export class FinanceService {
       queryBuilder.andWhere('t.type = :type', { type: filter.type });
     }
 
-    if (filter?.startDate && filter?.endDate) {
-      queryBuilder.andWhere('t.transactionDate BETWEEN :start AND :end', {
-        start: new Date(filter.startDate),
-        end: new Date(filter.endDate),
-      });
-    }
+    await this.applyDateRange(queryBuilder, tenantId, filter ?? {});
 
     if (filter?.bookingId) {
       queryBuilder.andWhere('t.bookingId = :bookingId', { bookingId: filter.bookingId });
@@ -352,12 +369,7 @@ export class FinanceService {
       qb.andWhere('t.type = :type', { type: query.type });
     }
 
-    if (query.startDate && query.endDate) {
-      qb.andWhere('t.transactionDate BETWEEN :start AND :end', {
-        start: new Date(query.startDate),
-        end: new Date(query.endDate),
-      });
-    }
+    await this.applyDateRange(qb, tenantId, query);
 
     if (query.bookingId) {
       qb.andWhere('t.bookingId = :bookingId', { bookingId: query.bookingId });
@@ -387,114 +399,197 @@ export class FinanceService {
     return transaction;
   }
 
+  private assertVoidableOriginal(original: Transaction): void {
+    if (original.voidedAt !== null) {
+      throw new ConflictException('finance.transaction_already_voided');
+    }
+    if (original.reversalOfId !== null) {
+      throw new ConflictException('finance.cannot_void_a_reversal');
+    }
+  }
+
+  /**
+   * Cancelling a booking already reversed what the client had paid. Voiding a payment or refund of it
+   * afterwards would count that money twice, so a void may only bring the booking's live income closer
+   * to zero (which repairs bookings that were left unbalanced earlier).
+   */
+  private async assertVoidKeepsCancelledBookingBalanced(
+    manager: EntityManager,
+    lockedBooking: Booking | null,
+    original: Transaction,
+  ): Promise<void> {
+    const movesIncome = original.type === TransactionType.INCOME || original.type === TransactionType.REFUND;
+    if (lockedBooking?.status !== BookingStatus.CANCELLED || !movesIncome) {
+      return;
+    }
+
+    const liveRows = await manager.find(Transaction, {
+      where: {
+        tenantId: original.tenantId,
+        bookingId: lockedBooking.id,
+        type: In([TransactionType.INCOME, TransactionType.REFUND]),
+        voidedAt: IsNull(),
+        reversalOfId: IsNull(),
+      },
+    });
+    const incomeOf = (row: Transaction) =>
+      row.type === TransactionType.REFUND ? -Math.abs(Number(row.amount)) : Number(row.amount);
+    const before = liveRows.reduce((sum, row) => MathUtils.add(sum, incomeOf(row)), 0);
+    const after = MathUtils.subtract(before, incomeOf(original));
+    if (Math.abs(after) >= Math.abs(before)) {
+      throw new ConflictException('finance.void_on_cancelled_booking');
+    }
+  }
+
+  private buildReversalDescription(id: string, reason?: string): string {
+    return reason ? `Void: ${reason} — reversal of transaction ${id}` : `Reversal of transaction ${id}`;
+  }
+
+  private async syncBookingAmountPaidOnVoid(
+    manager: EntityManager,
+    lockedBooking: Booking | null,
+    original: Transaction,
+  ): Promise<void> {
+    if (!lockedBooking || !original.bookingId) {
+      return;
+    }
+    // Expenses can be linked to a booking too, but they were never part of what the client paid.
+    if (original.type !== TransactionType.INCOME && original.type !== TransactionType.REFUND) {
+      return;
+    }
+
+    if (this.bookingAmountPaidSync) {
+      // Booking lock already held by caller for lock-order safety; adapter re-reads in-TX.
+      await this.bookingAmountPaidSync.syncOnTransactionVoid(manager, {
+        bookingId: original.bookingId,
+        tenantId: lockedBooking.tenantId,
+        transactionType: original.type,
+        transactionAmount: Number(original.amount) || 0,
+      });
+      return;
+    }
+
+    // Fallback for unit tests that omit the port provider (same math as adapter).
+    const paid = Number(lockedBooking.amountPaid || 0);
+    const originalAmount = Number(original.amount) || 0;
+    const adjustment = original.type === TransactionType.REFUND ? Math.abs(originalAmount) : -Math.abs(originalAmount);
+    const newPaid = Math.max(0, MathUtils.add(paid, adjustment));
+    lockedBooking.amountPaid = newPaid;
+    lockedBooking.paymentStatus = lockedBooking.derivePaymentStatus();
+    await manager.update(
+      Booking,
+      { id: lockedBooking.id, tenantId: lockedBooking.tenantId },
+      {
+        amountPaid: newPaid,
+        paymentStatus: lockedBooking.paymentStatus,
+        updatedAt: new Date(),
+      },
+    );
+  }
+
+  private async createVoidReversalInTx(
+    manager: EntityManager,
+    params: {
+      id: string;
+      tenantId: string;
+      resolvedUserId: string | null;
+      reason?: string;
+    },
+  ): Promise<Transaction> {
+    const { id, tenantId, resolvedUserId, reason } = params;
+
+    // Peek without lock to learn bookingId for lock order: Booking then Transaction.
+    const peek = await manager.findOne(Transaction, {
+      where: { id, tenantId },
+    });
+
+    if (!peek) {
+      throw new NotFoundException({
+        code: 'finance.transaction_not_found',
+        args: { id },
+      });
+    }
+
+    let lockedBooking: Booking | null = null;
+    if (peek.bookingId) {
+      lockedBooking = await manager.findOne(Booking, {
+        where: { id: peek.bookingId, tenantId },
+        lock: { mode: 'pessimistic_write' },
+      });
+    }
+
+    const original = await manager.findOne(Transaction, {
+      where: { id, tenantId },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!original) {
+      throw new NotFoundException({
+        code: 'finance.transaction_not_found',
+        args: { id },
+      });
+    }
+
+    this.assertVoidableOriginal(original);
+    await this.assertVoidKeepsCancelledBookingBalanced(manager, lockedBooking, original);
+
+    const reversal = manager.create(Transaction, {
+      tenantId,
+      type: original.type,
+      amount: -original.amount,
+      currency: original.currency,
+      exchangeRate: original.exchangeRate,
+      category: 'REVERSAL',
+      categoryId: original.categoryId,
+      bookingId: original.bookingId,
+      taskId: original.taskId,
+      payoutId: original.payoutId,
+      paymentMethod: original.paymentMethod,
+      reference: original.reference,
+      department: original.department,
+      revenueAccountCode: original.revenueAccountCode,
+      description: this.buildReversalDescription(id, reason),
+      transactionDate: new Date(),
+      reversalOfId: original.id,
+    });
+
+    const saved = await manager.save(reversal);
+
+    await manager.update(
+      Transaction,
+      { id: original.id, tenantId },
+      {
+        voidedAt: new Date(),
+        voidedBy: resolvedUserId,
+      },
+    );
+
+    await this.syncBookingAmountPaidOnVoid(manager, lockedBooking, original);
+    return saved;
+  }
+
+  /**
+   * Void inside a caller-owned transaction. Like `createTransactionWithManager`, the caller must
+   * call `notifyTransactionCreated(reversal, id)` after its commit.
+   */
+  async voidTransactionWithManager(manager: EntityManager, id: string, reason: string): Promise<Transaction> {
+    return this.createVoidReversalInTx(manager, {
+      id,
+      tenantId: TenantContextService.getTenantIdOrThrow(),
+      resolvedUserId: TenantContextService.getCurrentUserIdOrNull() ?? null,
+      reason,
+    });
+  }
+
   async voidTransaction(id: string, reason?: string, currentUserId?: string | null): Promise<Transaction> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const resolvedUserId = currentUserId ?? TenantContextService.getCurrentUserIdOrNull() ?? null;
 
     let savedReversal: Transaction;
     try {
-      savedReversal = await this.dataSource.transaction(async (manager) => {
-        // Peek without lock to learn bookingId for lock order: Booking then Transaction.
-        const peek = await manager.findOne(Transaction, {
-          where: { id, tenantId },
-        });
-
-        if (!peek) {
-          throw new NotFoundException({
-            code: 'finance.transaction_not_found',
-            args: { id },
-          });
-        }
-
-        let lockedBooking: Booking | null = null;
-        if (peek.bookingId) {
-          lockedBooking = await manager.findOne(Booking, {
-            where: { id: peek.bookingId, tenantId },
-            lock: { mode: 'pessimistic_write' },
-          });
-        }
-
-        const original = await manager.findOne(Transaction, {
-          where: { id, tenantId },
-          lock: { mode: 'pessimistic_write' },
-        });
-
-        if (!original) {
-          throw new NotFoundException({
-            code: 'finance.transaction_not_found',
-            args: { id },
-          });
-        }
-
-        // Refuse to void an already-voided transaction.
-        if (original.voidedAt !== null) {
-          throw new ConflictException('finance.transaction_already_voided');
-        }
-
-        // Refuse to void a reversal (would create a reversal-of-a-reversal).
-        if (original.reversalOfId !== null) {
-          throw new ConflictException('finance.cannot_void_a_reversal');
-        }
-
-        const description = reason
-          ? `Void: ${reason} — reversal of transaction ${id}`
-          : `Reversal of transaction ${id}`;
-
-        const reversal = manager.create(Transaction, {
-          tenantId,
-          type: original.type,
-          amount: -original.amount,
-          currency: original.currency,
-          exchangeRate: original.exchangeRate,
-          category: 'REVERSAL',
-          categoryId: original.categoryId,
-          bookingId: original.bookingId,
-          taskId: original.taskId,
-          payoutId: original.payoutId,
-          paymentMethod: original.paymentMethod,
-          reference: original.reference,
-          department: original.department,
-          revenueAccountCode: original.revenueAccountCode,
-          description,
-          transactionDate: new Date(),
-          reversalOfId: original.id,
-        });
-
-        const saved = await manager.save(reversal);
-
-        // Mark original as voided.
-        await manager.update(
-          Transaction,
-          { id: original.id, tenantId },
-          {
-            voidedAt: new Date(),
-            voidedBy: resolvedUserId,
-          },
-        );
-
-        // Keep Booking.amountPaid in sync with the voided ledger row.
-        if (lockedBooking && original.bookingId) {
-          const paid = Number(lockedBooking.amountPaid || 0);
-          const originalAmount = Number(original.amount) || 0;
-          // INCOME void reduces paid; REFUND void restores paid.
-          const adjustment =
-            original.type === TransactionType.REFUND ? Math.abs(originalAmount) : -Math.abs(originalAmount);
-          const newPaid = Math.max(0, MathUtils.add(paid, adjustment));
-          lockedBooking.amountPaid = newPaid;
-          lockedBooking.paymentStatus = lockedBooking.derivePaymentStatus();
-          await manager.update(
-            Booking,
-            { id: lockedBooking.id, tenantId: lockedBooking.tenantId },
-            {
-              amountPaid: newPaid,
-              paymentStatus: lockedBooking.paymentStatus,
-              updatedAt: new Date(),
-            },
-          );
-        }
-
-        return saved;
-      });
+      savedReversal = await this.dataSource.transaction(async (manager) =>
+        this.createVoidReversalInTx(manager, { id, tenantId, resolvedUserId, reason }),
+      );
     } catch (error) {
       // Unique partial index violation — concurrent void attempt won the race.
       if (error instanceof QueryFailedError && (error as QueryFailedError & { code?: string }).code === '23505') {
@@ -511,12 +606,45 @@ export class FinanceService {
     return savedReversal;
   }
 
+  private mapTransactionExportRow(row: unknown): Record<string, string | number> {
+    const typedRow = row as {
+      t_id?: string;
+      t_type?: string;
+      t_amount?: string;
+      t_currency?: string;
+      t_exchange_rate?: string;
+      t_category?: string;
+      t_department?: string;
+      t_booking_id?: string;
+      t_task_id?: string;
+      t_payout_id?: string;
+      t_description?: string;
+      t_transaction_date?: string;
+      t_created_at?: string;
+    };
+
+    return {
+      id: typedRow.t_id ?? 'unknown',
+      type: typedRow.t_type ?? 'UNKNOWN',
+      amount: Number(typedRow.t_amount ?? 0),
+      currency: typedRow.t_currency ?? '',
+      exchangeRate: Number(typedRow.t_exchange_rate ?? 1),
+      category: typedRow.t_category ?? '',
+      department: typedRow.t_department ?? '',
+      bookingId: typedRow.t_booking_id ?? '',
+      taskId: typedRow.t_task_id ?? '',
+      payoutId: typedRow.t_payout_id ?? '',
+      description: typedRow.t_description ?? '',
+      transactionDate: typedRow.t_transaction_date ? new Date(typedRow.t_transaction_date).toISOString() : '',
+      createdAt: typedRow.t_created_at ? new Date(typedRow.t_created_at).toISOString() : '',
+    };
+  }
+
   async exportTransactionsToCSV(res: Response): Promise<void> {
     // SECURITY FIX: Use tenant-scoped stream query builder to prevent cross-tenant data leakage
-    const queryStream = await this.transactionRepository
-      .createStreamQueryBuilder('t')
-      .orderBy('t.transactionDate', 'DESC')
-      .stream();
+    const queryStream = await streamQueryRows(
+      this.transactionRepository.createStreamQueryBuilder('t').orderBy('t.transactionDate', 'DESC'),
+    );
 
     const fields = [
       'id',
@@ -534,51 +662,18 @@ export class FinanceService {
       'createdAt',
     ];
 
-    const transformFn = (row: unknown) => {
-      const typedRow = row as {
-        t_id?: string;
-        t_type?: string;
-        t_amount?: string;
-        t_currency?: string;
-        t_exchange_rate?: string;
-        t_category?: string;
-        t_department?: string;
-        t_booking_id?: string;
-        t_task_id?: string;
-        t_payout_id?: string;
-        t_description?: string;
-        t_transaction_date?: string;
-        t_created_at?: string;
-      };
-
-      return {
-        id: typedRow.t_id ?? 'unknown',
-        type: typedRow.t_type ?? 'UNKNOWN',
-        amount: Number(typedRow.t_amount ?? 0),
-        currency: typedRow.t_currency ?? '',
-        exchangeRate: Number(typedRow.t_exchange_rate ?? 1),
-        category: typedRow.t_category ?? '',
-        department: typedRow.t_department ?? '',
-        bookingId: typedRow.t_booking_id ?? '',
-        taskId: typedRow.t_task_id ?? '',
-        payoutId: typedRow.t_payout_id ?? '',
-        description: typedRow.t_description ?? '',
-        transactionDate: typedRow.t_transaction_date ? new Date(typedRow.t_transaction_date).toISOString() : '',
-        createdAt: typedRow.t_created_at ? new Date(typedRow.t_created_at).toISOString() : '',
-      };
-    };
-
     await this.exportService.streamFromStream(
       res,
       queryStream,
       `transactions-export-${new Date().toISOString().split('T')[0]}.csv`,
       fields,
-      transformFn,
+      (row) => this.mapTransactionExportRow(row),
     );
   }
 
   async getTransactionSummary(): Promise<{
     totalIncome: number;
+    totalRefunds: number;
     totalExpenses: number;
     totalPayroll: number;
     netBalance: number;
@@ -586,47 +681,23 @@ export class FinanceService {
   }> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const tenant = await this.tenantsService.findOne(tenantId);
-    // Exclude voided originals and their reversal rows so nets stay correct.
-    const result = await this.transactionRepository
+    const sums = await this.transactionRepository
       .createQueryBuilder('t')
-      .select('t.type', 'type')
-      .addSelect('SUM(CAST(t.amount AS DECIMAL) * CAST(t.exchange_rate AS DECIMAL))', 'total')
+      .select(LEDGER_SUM_SQL.income, 'income')
+      .addSelect(LEDGER_SUM_SQL.refunds, 'refunds')
+      .addSelect(LEDGER_SUM_SQL.expenses, 'expenses')
+      .addSelect(LEDGER_SUM_SQL.payroll, 'payroll')
       .where('t.tenantId = :tenantId', { tenantId })
-      .andWhere('t.voidedAt IS NULL')
-      .andWhere('t.reversalOfId IS NULL')
-      .groupBy('t.type')
-      .getRawMany<{ type: TransactionType; total: string }>();
+      .getRawOne<LedgerSumsRaw>();
 
-    const summary = {
-      totalIncome: 0,
-      totalExpenses: 0,
-      totalPayroll: 0,
-      netBalance: 0,
+    const { income, refunds, expenses, payroll, net } = ledgerTotalsFromSums(sums);
+    return {
+      totalIncome: income,
+      totalRefunds: refunds,
+      totalExpenses: expenses,
+      totalPayroll: payroll,
+      netBalance: net,
       currency: tenant.baseCurrency,
     };
-
-    for (const row of result) {
-      const amount = MathUtils.parseFinancialAmount(row.total);
-      switch (row.type) {
-        case TransactionType.INCOME:
-          summary.totalIncome = amount;
-          break;
-        case TransactionType.REFUND:
-          summary.totalExpenses = MathUtils.add(summary.totalExpenses, amount);
-          break;
-        case TransactionType.EXPENSE:
-          summary.totalExpenses = MathUtils.add(summary.totalExpenses, amount);
-          break;
-        case TransactionType.PAYROLL:
-          summary.totalPayroll = amount;
-          break;
-      }
-    }
-
-    summary.netBalance = MathUtils.subtract(
-      MathUtils.subtract(summary.totalIncome, summary.totalExpenses),
-      summary.totalPayroll,
-    );
-    return summary;
   }
 }

@@ -1,3 +1,4 @@
+import { UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { EventBus } from '@nestjs/cqrs';
@@ -7,12 +8,14 @@ import { getRepositoryToken, TypeOrmModule } from '@nestjs/typeorm';
 import type { Repository } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { randomUUID } from 'node:crypto';
+import { FlagsService } from '../../../src/common/flags/flags.service';
+import { MetricsFactory } from '../../../src/common/services/metrics.factory';
+import { createMockMetricsFactory } from '../../helpers/mock-factories';
 import { CacheUtilsService } from '../../../src/common/cache/cache-utils.service';
 import { CursorAuthService } from '../../../src/common/services/cursor-auth.service';
 import { PasswordHashService } from '../../../src/common/services/password-hash.service';
 import { TenantContextService } from '../../../src/common/services/tenant-context.service';
 
-void globalThis.fetch;
 import { GeoIpService } from '../../../src/common/services/geoip.service';
 import { AuditService } from '../../../src/modules/audit/application/audit.service';
 import { AuthService } from '../../../src/modules/auth/application/auth.service';
@@ -30,14 +33,14 @@ import { TokenBlacklistService } from '../../../src/modules/auth/application/tok
 import { EmployeeWallet } from '../../../src/modules/finance/domain/entities/employee-wallet.entity';
 import { Profile } from '../../../src/modules/hr/domain/entities/profile.entity';
 import { MailService } from '../../../src/modules/mail/application/mail.service';
-import { Tenant } from '../../../src/modules/tenants/entities/tenant.entity';
-import { TenantsService } from '../../../src/modules/tenants/tenants.service';
+import { Tenant } from '../../../src/modules/tenants/domain/entities/tenant.entity';
+import { TenantsService } from '../../../src/modules/tenants/application/tenants.service';
 import { User } from '../../../src/modules/users/domain/entities/user.entity';
 import { UsersService } from '../../../src/modules/users/application/users.service';
 import { UserRepository } from '../../../src/modules/users/infrastructure/user.repository';
 
-void globalThis.fetch;
 import { AuditPublisher } from '../../../src/modules/audit/application/audit.publisher';
+import { createTestDataSource } from '../../utils/create-test-datasource';
 
 // Mock CacheUtilsService with in-memory map
 class MockCacheUtilsService {
@@ -62,6 +65,8 @@ const mockMailService = {
   queuePasswordReset: jest.fn(),
 };
 
+const LOCKED = 'auth.account_locked_seconds';
+
 describe('Auth Lockout Integration', () => {
   let module: TestingModule;
   let authService: AuthService;
@@ -70,33 +75,13 @@ describe('Auth Lockout Integration', () => {
   let userRepository: Repository<User>;
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     userRepository = dataSource.getRepository(User);
 
     module = await Test.createTestingModule({
       imports: [
-        TypeOrmModule.forRoot({
-          type: 'postgres',
-          host: dbConfig.host,
-          port: dbConfig.port,
-          username: dbConfig.username,
-          password: dbConfig.password,
-          database: dbConfig.database,
-          entities: [__dirname + '/../../../src/**/*.entity.ts'],
-          synchronize: false,
-        }),
+        TypeOrmModule.forRoot(createTestDataSource().options),
         TypeOrmModule.forFeature([
           User,
           RefreshToken,
@@ -130,6 +115,8 @@ describe('Auth Lockout Integration', () => {
           useValue: { publish: jest.fn() },
         },
         TenantsService,
+        { provide: FlagsService, useValue: { isEnabled: jest.fn().mockReturnValue(true) } },
+        { provide: MetricsFactory, useValue: createMockMetricsFactory() },
         TokenService,
         {
           provide: MfaService,
@@ -251,35 +238,19 @@ describe('Auth Lockout Integration', () => {
     // 2. Fail 3 times
     const loginDto = { email: registerDto.email, password: 'WrongPassword!' };
 
-    try {
-      await authService.login(loginDto);
-    } catch {
-      /* expected login failure - attempt 1 */
-    }
-    try {
-      await authService.login(loginDto);
-    } catch {
-      /* expected login failure - attempt 2 */
-    }
-    try {
-      await authService.login(loginDto);
-    } catch {
-      /* expected login failure - attempt 3 -> triggers lockout */
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const error = await authService.login(loginDto).catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(UnauthorizedException);
+      expect((error as UnauthorizedException).getResponse()).not.toMatchObject({ code: LOCKED });
     }
 
     // 3. Verify Lockout on 4th attempt
-    await expect(authService.login(loginDto)).rejects.toThrow(
-      expect.objectContaining({
-        message: expect.stringContaining('Account temporarily locked'),
-      }),
-    );
+    await expect(authService.login(loginDto)).rejects.toMatchObject({ response: { code: LOCKED } });
 
     // 4. Verify correct password also rejected while locked
-    await expect(authService.login({ ...loginDto, password: 'Password123!' })).rejects.toThrow(
-      expect.objectContaining({
-        message: expect.stringContaining('Account temporarily locked'),
-      }),
-    );
+    await expect(authService.login({ ...loginDto, password: 'Password123!' })).rejects.toMatchObject({
+      response: { code: LOCKED },
+    });
 
     // 5. Wait for expiration (2s + buffer)
     await new Promise((r) => setTimeout(r, 2200));

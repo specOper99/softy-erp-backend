@@ -1,22 +1,9 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
 import { seedTestDatabase } from './utils/seed-data';
-
-// Mock ThrottlerGuard to always allow requests in tests
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('Time Entries E2E Tests', () => {
   let app: INestApplication;
@@ -31,34 +18,7 @@ describe('Time Entries E2E Tests', () => {
       throw new Error('Missing required environment variable: SEED_ADMIN_PASSWORD');
     }
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        sendBookingRescheduleNotification: jest.fn().mockResolvedValue(undefined),
-        sendPaymentReceipt: jest.fn().mockResolvedValue(undefined),
-        sendCancellationEmail: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: { enableImplicitConversion: true },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed database
     const dataSource = app.get(DataSource);
@@ -71,60 +31,39 @@ describe('Time Entries E2E Tests', () => {
     });
 
     accessToken = loginResponse.body.data?.accessToken;
-    // Get package ID from seed data
-    const packagesRes = await request(app.getHttpServer())
-      .get('/api/v1/packages')
-      .set('Host', tenantHost)
-      .set('Authorization', `Bearer ${accessToken}`);
-    const packageId = unwrapListData<{ id: string }>(packagesRes.body)[0]?.id;
-
-    // Create client for booking
-    const clientRes = await request(app.getHttpServer())
-      .post('/api/v1/clients')
-      .set('Host', tenantHost)
-      .set('Authorization', `Bearer ${accessToken}`)
-      .send({
-        name: 'Timer Test Client',
-        email: `timer-test-${Date.now()}@example.com`,
-        phone: '+1234567890',
-      });
-    const clientId = clientRes.body.data?.id;
-
-    if (packageId && clientId) {
-      // Create booking
-      const bookingRes = await request(app.getHttpServer())
-        .post('/api/v1/bookings')
+    const post = (path: string, body: object) =>
+      request(app.getHttpServer())
+        .post(`/api/v1/${path}`)
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${accessToken}`)
-        .send({
-          clientId,
-          eventDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-          packageId,
-          startTime: '10:00',
-        });
-      const bookingId = bookingRes.body.data?.id;
+        .send(body)
+        .expect(201);
 
-      if (bookingId) {
-        // Confirm booking to create tasks
-        await request(app.getHttpServer())
-          .patch(`/api/v1/bookings/${bookingId}/confirm`)
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${accessToken}`);
+    const booking = await post('bookings', {
+      clientId: seedData.client.id,
+      eventDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+      packageId: seedData.pkg.id,
+      processingTypeIds: [seedData.processingType.id],
+      startTime: '10:00',
+    });
+    const bookingId = booking.body.data.id as string;
 
-        // Get the first task from this booking
-        const tasksRes = await request(app.getHttpServer())
-          .get('/api/v1/tasks')
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${accessToken}`);
-
-        const bookingTasks = unwrapListData<{ bookingId: string; id: string }>(tasksRes.body).filter(
-          (t) => t.bookingId === bookingId,
-        );
-        if (bookingTasks?.length > 0) {
-          createdTaskId = bookingTasks[0]!.id;
-        }
-      }
-    }
+    // Confirming the booking creates its task.
+    await request(app.getHttpServer())
+      .patch(`/api/v1/bookings/${bookingId}/confirm`)
+      .set('Host', tenantHost)
+      .set('Authorization', `Bearer ${accessToken}`)
+      .expect(200);
+    const tasksRes = await request(app.getHttpServer())
+      .get('/api/v1/tasks')
+      .set('Host', tenantHost)
+      .set('Authorization', `Bearer ${accessToken}`)
+      .expect(200);
+    const task = unwrapListData<{ bookingId: string; id: string }>(tasksRes.body).find(
+      (candidate) => candidate.bookingId === bookingId,
+    );
+    if (!task) throw new Error('Confirming the booking created no task');
+    createdTaskId = task.id;
   });
 
   afterAll(async () => {

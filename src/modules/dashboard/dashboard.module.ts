@@ -7,6 +7,7 @@ import { FinanceModule } from '../finance/finance.module';
 import { HrModule } from '../hr/hr.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { TasksModule } from '../tasks/tasks.module';
+import { TenantsModule } from '../tenants/tenants.module';
 import { DashboardController } from './api/dashboard.controller';
 import { DashboardGateway } from './api/dashboard.gateway';
 import { DashboardService } from './application/dashboard.service';
@@ -27,6 +28,7 @@ import { DashboardWalletBalanceHandler } from './infrastructure/wallet-balance-u
     HrModule,
     AnalyticsModule,
     NotificationsModule,
+    TenantsModule,
   ],
   controllers: [DashboardController],
   providers: [

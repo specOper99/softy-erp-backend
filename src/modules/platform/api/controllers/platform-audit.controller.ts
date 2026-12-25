@@ -1,7 +1,8 @@
 import { SkipTenant } from '../../../tenants/infrastructure/decorators/skip-tenant.decorator';
 
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Controller, Get, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { isISO8601 } from 'class-validator';
 import { RequireContext } from '../../../../common/decorators/context.decorator';
 import { ContextType } from '../../../../common/enums/context-type.enum';
 import { PlatformContextGuard } from '../../../../common/guards/platform-context.guard';
@@ -47,7 +48,11 @@ Logs include: tenant operations, impersonation sessions, security events, config
   })
   @ApiQuery({ name: 'targetTenantId', required: false, description: 'Filter by affected tenant UUID' })
   @ApiQuery({ name: 'startDate', required: false, description: 'Start of date range (ISO 8601)' })
-  @ApiQuery({ name: 'endDate', required: false, description: 'End of date range (ISO 8601)' })
+  @ApiQuery({
+    name: 'endDate',
+    required: false,
+    description: 'End of date range (ISO 8601); a bare date includes that whole day, UTC',
+  })
   @ApiQuery({ name: 'limit', required: false, description: 'Maximum results to return (default: 50)' })
   @ApiQuery({ name: 'offset', required: false, description: 'Offset for pagination' })
   @ApiResponse({
@@ -78,14 +83,20 @@ Logs include: tenant operations, impersonation sessions, security events, config
     },
   })
   async getAuditLogs(
-    @Query('platformUserId') platformUserId?: string,
+    @Query('platformUserId', new ParseUUIDPipe({ optional: true })) platformUserId?: string,
     @Query('action') action?: string,
-    @Query('targetTenantId') targetTenantId?: string,
+    @Query('targetTenantId', new ParseUUIDPipe({ optional: true })) targetTenantId?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
   ) {
+    for (const date of [startDate, endDate]) {
+      if (date && !isISO8601(date, { strict: true })) {
+        throw new BadRequestException('validation.invalid_date');
+      }
+    }
+
     const MAX_LIMIT = 100;
     const DEFAULT_LIMIT = 50;
 
@@ -103,8 +114,8 @@ Logs include: tenant operations, impersonation sessions, security events, config
       platformUserId,
       action: action as PlatformAction | undefined,
       targetTenantId,
-      startDate: startDate ? new Date(startDate) : undefined,
-      endDate: endDate ? new Date(endDate) : undefined,
+      startDate: startDate || undefined,
+      endDate: endDate || undefined,
       limit: effectiveLimit,
       offset: effectiveOffset,
     });

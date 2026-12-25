@@ -5,15 +5,16 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-const ROOT = path.join(__dirname, '../../..');
-
-function read(file: string): string {
-  return fs.readFileSync(path.join(ROOT, file), 'utf8');
-}
+const BACKEND = path.join(__dirname, '../..');
+/** Holds the frontend and the shared docs on a developer's machine. CI checks out the backend alone. */
+const WORKSPACE = path.join(BACKEND, '..');
+const DEPLOY_WORKFLOW = '.github/workflows/deploy.yml';
 
 function checkDeprecatedDeployHardDisabled(): void {
-  for (const wf of ['backend/.github/workflows/deploy.yml', 'frontend/.github/workflows/deploy.yml']) {
-    const content = read(wf);
+  const frontend = path.join(WORKSPACE, 'frontend');
+  for (const repo of fs.existsSync(frontend) ? [BACKEND, frontend] : [BACKEND]) {
+    const wf = path.join(repo, DEPLOY_WORKFLOW);
+    const content = fs.readFileSync(wf, 'utf8');
     if (!content.includes('permanently disabled') && !content.includes('Fail closed')) {
       throw new Error(`${wf} must hard-disable legacy SSH deploy`);
     }
@@ -24,8 +25,9 @@ function checkDeprecatedDeployHardDisabled(): void {
 }
 
 function checkLivingDocs(): void {
+  if (!fs.existsSync(path.join(WORKSPACE, 'docs'))) return;
   for (const doc of ['docs/BASELINE_REPORT.md', 'docs/RECOVERY_CONTRACT.md', 'docs/MEASUREMENT_CONTRACT.md']) {
-    if (!fs.existsSync(path.join(ROOT, doc))) {
+    if (!fs.existsSync(path.join(WORKSPACE, doc))) {
       throw new Error(`Missing living doc: ${doc}`);
     }
   }

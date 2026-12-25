@@ -6,5 +6,5 @@
   "notification_not_found": "الإشعار غير موجود",
   "notification_read_all": "تم تمييز جميع الإشعارات كمقروءة",
   "consent_not_found": "الموافقة غير موجودة",
-  "request_processing": "طلب برمز تكرار هذا قيد المعالجة بالفعل"
+  "request_processing": "هذا الطلب قيد المعالجة بالفعل. انتظر لحظة ثم حدّث الصفحة لرؤية النتيجة"
 }

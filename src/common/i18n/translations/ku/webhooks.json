@@ -12,5 +12,8 @@
   "request_timeout": "کاتی داواکاری webhook تەواوبوو",
   "upstream_http_error": "کۆتایی وێب هووک HTTP {statusCode} {statusMessage}ی گەڕاندەوە",
   "missing_response_status": "کۆدی دۆخی وەڵامی HTTP ونە",
-  "operation_aborted": "کردارەکە هەڵوەشێندرایەوە"
+  "operation_aborted": "کردارەکە هەڵوەشێندرایەوە",
+  "delivery_not_found": "گەیاندنی وێب هووک نەدۆزرایەوە",
+  "delivery_not_replayable": "تەنیا گەیاندنە شکستخواردووەکان یان دووبارەکردنەوەکان دەکرێت دووبارە بکرێنەوە",
+  "delivery_payload_invalid": "بارەی گەیاندن خانە پێویستەکانی ڕوودادی تێدایە"
 }

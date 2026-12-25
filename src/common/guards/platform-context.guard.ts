@@ -9,7 +9,11 @@ interface PlatformUser {
 
 @Injectable()
 export class PlatformContextGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  private readonly reflector: Reflector;
+
+  constructor(reflector: Reflector) {
+    this.reflector = reflector;
+  }
 
   canActivate(context: ExecutionContext): boolean {
     const requiredContext = this.reflector.getAllAndOverride<ContextType>(CONTEXT_TYPE_KEY, [

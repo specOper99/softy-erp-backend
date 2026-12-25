@@ -18,13 +18,17 @@ export class AuditLogFilterDto extends CursorPaginationDto {
   @IsUUID()
   userId?: string;
 
-  @ApiPropertyOptional({ description: 'Filter by start date (ISO format)' })
+  @ApiPropertyOptional({
+    description: 'From this date or time on (ISO 8601). A bare date starts that day in the studio timezone',
+  })
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   startDate?: string;
 
-  @ApiPropertyOptional({ description: 'Filter by end date (ISO format)' })
+  @ApiPropertyOptional({
+    description: 'Up to this date or time (ISO 8601). A bare date includes that whole day in the studio timezone',
+  })
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   endDate?: string;
 }

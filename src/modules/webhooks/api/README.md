@@ -1,3 +1,3 @@
 # Webhooks module — API layer
 
-No HTTP controllers yet; outbound delivery only.
+Tenant HTTP controllers for webhook CRUD, secret rotation, delivery log, and failed-delivery replay.

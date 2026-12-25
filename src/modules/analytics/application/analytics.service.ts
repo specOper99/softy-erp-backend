@@ -5,7 +5,10 @@ import { MathUtils } from '../../../common/utils/math.utils';
 import { BookingStatus } from '../../bookings/domain/enums/booking-status.enum';
 import { BookingRepository } from '../../bookings/infrastructure/booking.repository';
 import { FinancialReportFilterDto } from '../../finance/api/dto/financial-report.dto';
+import { getReportCacheVersion } from '../../finance/application/report-cache-version';
+import { resolveReportRange, resolveTimeZone } from '../../finance/domain/helpers/calendar-date.util';
 import { RevenueByPackageEntry, RevenueByPackageRaw, TaxReportRaw } from '../../finance/domain/types/report.types';
+import { TenantsService } from '../../tenants/application/tenants.service';
 
 @Injectable()
 export class AnalyticsService {
@@ -15,14 +18,20 @@ export class AnalyticsService {
   constructor(
     private readonly bookingRepository: BookingRepository,
     private readonly cacheUtils: CacheUtilsService,
+    private readonly tenantsService: TenantsService,
   ) {}
 
-  private getReportCacheKey(tenantId: string, reportType: string, dateRange: string): string {
-    return `analytics:report:${tenantId}:${reportType}:${dateRange}`;
+  private getReportCacheKey(tenantId: string, version: string, reportType: string, dateRange: string): string {
+    return `analytics:report:${tenantId}:v${version}:${reportType}:${dateRange}`;
+  }
+
+  private async getEventDateRange(tenantId: string, range: { startDate: string; endDate: string }) {
+    const tenant = await this.tenantsService.findOne(tenantId);
+    return resolveReportRange(range, resolveTimeZone(tenant.timezone));
   }
 
   private parseCount(value: string | number | null | undefined): number {
-    const n = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
+    const n = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
     if (!Number.isFinite(n) || Number.isNaN(n) || n < 0) return 0;
     return Math.min(1_000_000_000, Math.trunc(n));
   }
@@ -31,7 +40,8 @@ export class AnalyticsService {
     const tenantId = TenantContextService.getTenantIdOrThrow();
 
     const dateRange = `${filter.startDate}_${filter.endDate}`;
-    const cacheKey = this.getReportCacheKey(tenantId, 'revenue-by-package', dateRange);
+    const version = await getReportCacheVersion(this.cacheUtils, tenantId);
+    const cacheKey = this.getReportCacheKey(tenantId, version, 'revenue-by-package', dateRange);
 
     // Try cache first
     if (!nocache) {
@@ -39,12 +49,14 @@ export class AnalyticsService {
       if (cached) return cached;
     }
 
+    const { start, end } = await this.getEventDateRange(tenantId, filter);
+
     const result = await this.bookingRepository
       .createQueryBuilder('b')
       .leftJoin('b.servicePackage', 'pkg')
       .andWhere('b.tenantId = :tenantId', { tenantId })
-      .andWhere('b.eventDate >= :startDate', { startDate: filter.startDate })
-      .andWhere('b.eventDate <= :endDate', { endDate: filter.endDate })
+      .andWhere('b.eventDate >= :start', { start })
+      .andWhere('b.eventDate < :end', { end })
       .andWhere('b.status IN (:...statuses)', {
         statuses: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED],
       })
@@ -69,11 +81,12 @@ export class AnalyticsService {
 
   async getTaxReport(startDate: string, endDate: string) {
     const tenantId = TenantContextService.getTenantIdOrThrow();
+    const { start, end } = await this.getEventDateRange(tenantId, { startDate, endDate });
     const result = await this.bookingRepository
       .createQueryBuilder('b')
       .andWhere('b.tenantId = :tenantId', { tenantId })
-      .andWhere('b.eventDate >= :startDate', { startDate })
-      .andWhere('b.eventDate <= :endDate', { endDate })
+      .andWhere('b.eventDate >= :start', { start })
+      .andWhere('b.eventDate < :end', { end })
       .andWhere('b.status IN (:...statuses)', {
         statuses: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED],
       })

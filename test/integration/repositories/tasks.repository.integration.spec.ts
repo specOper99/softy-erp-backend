@@ -1,15 +1,17 @@
 import type { Repository } from 'typeorm';
-import { DataSource } from 'typeorm';
+import type { DataSource } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
-import { ProcessingType } from '../../../src/modules/catalog/domain/entities/task-type.entity';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
 import { TaskStatus } from '../../../src/modules/tasks/domain/enums/task-status.enum';
 import { User } from '../../../src/modules/users/domain/entities/user.entity';
 import { Role } from '../../../src/modules/users/domain/enums/role.enum';
+import { createTestDataSource } from '../../utils/create-test-datasource';
+import { resetDatabase } from '../../utils/reset-database';
 
 describe('TasksRepository Integration Tests', () => {
   let dataSource: DataSource;
@@ -24,18 +26,7 @@ describe('TasksRepository Integration Tests', () => {
   const tenant2 = randomUUID();
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      type: 'postgres',
-      host: dbConfig.host,
-      port: dbConfig.port,
-      username: dbConfig.username,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      entities: [__dirname + '/../../../src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     taskRepository = dataSource.getRepository(Task);
     userRepository = dataSource.getRepository(User);
@@ -46,15 +37,13 @@ describe('TasksRepository Integration Tests', () => {
   });
 
   afterAll(async () => {
-    if (dataSource && dataSource.isInitialized) {
+    if (dataSource?.isInitialized) {
       await dataSource.destroy();
     }
   });
 
   beforeEach(async () => {
-    await dataSource.query(
-      'TRUNCATE TABLE "tasks", "processing_types", "bookings", "users", "service_packages", "clients" CASCADE',
-    );
+    await resetDatabase(dataSource, [tenant1, tenant2]);
   });
 
   describe('Task Assignment Workflows', () => {
@@ -89,6 +78,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -100,6 +90,7 @@ describe('TasksRepository Integration Tests', () => {
       });
 
       const processingType = await processingTypeRepository.save({
+        packageId: pkg.id,
         name: 'Photography',
         description: 'Photo task',
         tenantId: tenant1,
@@ -163,6 +154,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -174,6 +166,7 @@ describe('TasksRepository Integration Tests', () => {
       });
 
       const processingType = await processingTypeRepository.save({
+        packageId: pkg.id,
         name: 'Photography',
         description: 'Photo task',
         tenantId: tenant1,
@@ -227,6 +220,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -238,6 +232,7 @@ describe('TasksRepository Integration Tests', () => {
       });
 
       const processingType = await processingTypeRepository.save({
+        packageId: pkg.id,
         name: 'Photography',
         description: 'Photo task',
         tenantId: tenant1,
@@ -298,6 +293,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -309,6 +305,7 @@ describe('TasksRepository Integration Tests', () => {
       });
 
       const processingType = await processingTypeRepository.save({
+        packageId: pkg.id,
         name: 'Photography',
         description: 'Photo task',
         tenantId: tenant1,
@@ -386,6 +383,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-06-01'),
         totalPrice: 1000,
         subTotal: 1000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -402,6 +400,7 @@ describe('TasksRepository Integration Tests', () => {
         eventDate: new Date('2026-07-01'),
         totalPrice: 2000,
         subTotal: 2000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,
@@ -413,12 +412,14 @@ describe('TasksRepository Integration Tests', () => {
       });
 
       const processingType1 = await processingTypeRepository.save({
+        packageId: pkg1.id,
         name: 'Type 1',
         description: 'Desc',
         tenantId: tenant1,
       });
 
       const processingType2 = await processingTypeRepository.save({
+        packageId: pkg2.id,
         name: 'Type 2',
         description: 'Desc',
         tenantId: tenant2,

@@ -3,32 +3,31 @@ import type { DataSource, Repository } from 'typeorm';
 import type { OutboxEvent } from '../src/common/entities/outbox-event.entity';
 import { OutboxStatus } from '../src/common/entities/outbox-event.entity';
 import { OutboxRelayService } from '../src/common/services/outbox-relay.service';
+import { createTestDataSource } from './utils/create-test-datasource';
 
 describe('Transactional Outbox Integration', () => {
   let dataSource: DataSource;
   let outboxRepository: Repository<OutboxEvent>;
   let relayService: OutboxRelayService;
+  const queue = { add: jest.fn().mockResolvedValue({}), getFailed: jest.fn().mockResolvedValue([]) };
 
   beforeAll(async () => {
-    dataSource = globalThis.__DATA_SOURCE__!;
-
-    if (!dataSource || !dataSource.isInitialized) {
-      throw new Error('DataSource not initialized. Ensure integration setup ran.');
-    }
+    dataSource = await createTestDataSource().initialize();
 
     outboxRepository = dataSource.getRepository('OutboxEvent') as Repository<OutboxEvent>;
-    relayService = new OutboxRelayService(outboxRepository, {} as never, {} as never);
+    relayService = new OutboxRelayService(outboxRepository, dataSource, queue as never);
   });
 
   afterAll(async () => {
     if (dataSource?.isInitialized) {
-      await outboxRepository.delete({});
+      await outboxRepository.createQueryBuilder().delete().execute();
     }
+    await dataSource?.destroy();
   });
 
   beforeEach(async () => {
     if (dataSource?.isInitialized) {
-      await outboxRepository.delete({});
+      await outboxRepository.createQueryBuilder().delete().execute();
     }
   });
 
@@ -68,6 +67,11 @@ describe('Transactional Outbox Integration', () => {
     const processedEvent = await outboxRepository.findOne({
       where: { id: event.id },
     });
-    expect(processedEvent?.status).toBe(OutboxStatus.PUBLISHED);
+    expect(processedEvent?.status).toBe(OutboxStatus.DISPATCHED);
+    expect(queue.add).toHaveBeenCalledWith(
+      'TestEvent',
+      expect.objectContaining({ eventId: event.id }),
+      expect.anything(),
+    );
   });
 });

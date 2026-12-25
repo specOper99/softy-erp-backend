@@ -194,7 +194,7 @@ export class PlatformSecurityService {
       this.assertValidIpOrCidr(ip);
     }
 
-    const beforeValue = tenant.securityPolicies || {};
+    const beforeValue = tenant.securityPolicies ?? {};
     tenant.securityPolicies = {
       ...tenant.securityPolicies,
       ipAllowlist: dto.allowedIps,
@@ -333,7 +333,7 @@ export class PlatformSecurityService {
   ): Promise<void> {
     const tenant = await this.getTenantOrThrow(tenantId);
 
-    const beforeValue = tenant.securityPolicies || {};
+    const beforeValue = tenant.securityPolicies ?? {};
     tenant.securityPolicies = {
       ...tenant.securityPolicies,
       ...policy,

@@ -81,6 +81,7 @@ describe('UsersService - Comprehensive Tests', () => {
     const mockRepo = {
       ...createMockRepository(),
       findByEmailGlobal: jest.fn(),
+      findByEmailInTenant: jest.fn(),
       findByEmailWithMfaSecretGlobal: jest.fn(),
       findByIdWithRecoveryCodesGlobal: jest.fn(),
       updatePasswordHashGlobal: jest.fn().mockResolvedValue({ affected: 1, raw: [] }),
@@ -143,7 +144,7 @@ describe('UsersService - Comprehensive Tests', () => {
     };
     userRepository.createQueryBuilder.mockReturnValue(defaultFindOneQb as unknown as SelectQueryBuilder<User>);
 
-    (userRepository as unknown as { findByEmailGlobal: jest.Mock }).findByEmailGlobal.mockResolvedValue(mockUser);
+    (userRepository as unknown as { findByEmailGlobal: jest.Mock }).findByEmailGlobal.mockResolvedValue(null);
     (
       userRepository as unknown as { findByEmailWithMfaSecretGlobal: jest.Mock }
     ).findByEmailWithMfaSecretGlobal.mockResolvedValue(mockUser);
@@ -366,31 +367,34 @@ describe('UsersService - Comprehensive Tests', () => {
   });
 
   describe('findByEmail', () => {
-    it('should return user by valid email within tenant', async () => {
-      const result = await service.findByEmail('test@example.com', 'tenant-123');
-      expect(result).toMatchObject({ email: 'test@example.com' });
+    it('looks the email up within the given tenant only', async () => {
+      const findByEmailInTenant = (userRepository as unknown as { findByEmailInTenant: jest.Mock }).findByEmailInTenant;
+      findByEmailInTenant.mockResolvedValue(mockUser);
+
+      await expect(service.findByEmail('test@example.com', 'tenant-123')).resolves.toBe(mockUser);
+      expect(findByEmailInTenant).toHaveBeenCalledWith('test@example.com', 'tenant-123');
+    });
+  });
+
+  describe('email normalization', () => {
+    const findByEmailGlobal = () => (userRepository as unknown as { findByEmailGlobal: jest.Mock }).findByEmailGlobal;
+
+    it('stores new emails in lower case', async () => {
+      await service.create({ email: ' New.User@Example.COM ', password: 'password123' });
+      expect(userRepository.create).toHaveBeenCalledWith(expect.objectContaining({ email: 'new.user@example.com' }));
     });
 
-    it('should return null for non-existent email within tenant', async () => {
-      const result = await service.findByEmail('notfound@example.com', 'tenant-123');
-      expect(result).toBeNull();
+    it('stores a changed email in lower case', async () => {
+      const saved = await service.update('test-uuid-123', { email: 'Changed@Example.com' });
+      expect(saved.email).toBe('changed@example.com');
     });
 
-    it('should query by (email, tenantId)', async () => {
-      await service.findByEmail('test@example.com', 'tenant-123');
-      expect(userRepository.findOne).toHaveBeenCalledWith({
-        where: { email: 'test@example.com', tenantId: 'tenant-123' },
-      });
-    });
-
-    it('returns null for email owned by another tenant', async () => {
-      // Explicit tenantId in where + TenantAwareRepository scope keeps foreign rows invisible.
-      userRepository.findOne.mockResolvedValueOnce(null);
-      const result = await service.findByEmail('test@example.com', 'other-tenant');
-      expect(result).toBeNull();
-      expect(userRepository.findOne).toHaveBeenCalledWith({
-        where: { email: 'test@example.com', tenantId: 'other-tenant' },
-      });
+    it('refuses an email that an older mixed-case account already uses', async () => {
+      findByEmailGlobal().mockResolvedValue({ ...mockUser, email: 'Dup@Example.com' });
+      await expect(service.create({ email: 'dup@example.com', password: 'password123' })).rejects.toThrow(
+        ConflictException,
+      );
+      expect(userRepository.save).not.toHaveBeenCalled();
     });
   });
 
@@ -649,11 +653,6 @@ describe('UsersService - Comprehensive Tests', () => {
       userRepository.createQueryBuilder.mockReturnValue(queryBuilderMock);
     });
 
-    it('findByEmailWithMfaSecret should return user with secret', async () => {
-      await service.findByEmailWithMfaSecret('test@example.com', 'tenant-1');
-      expect(queryBuilderMock.addSelect).toHaveBeenCalledWith('user.mfaSecret');
-    });
-
     it('findByIdWithMfaSecret should return user with secret', async () => {
       await service.findByIdWithMfaSecret('user-1');
       expect(queryBuilderMock.addSelect).toHaveBeenCalledWith('user.mfaSecret');
@@ -684,6 +683,11 @@ describe('UsersService - Comprehensive Tests', () => {
         { id: 'user-1' },
         { mfaSecret: 'new-secret', isMfaEnabled: true },
       );
+    });
+
+    it('updateMfaSecret clears the stored secret with null', async () => {
+      await service.updateMfaSecret('user-1', null, false);
+      expect(userRepository.update).toHaveBeenCalledWith({ id: 'user-1' }, { mfaSecret: null, isMfaEnabled: false });
     });
 
     it('updateMfaRecoveryCodes should update repository', async () => {

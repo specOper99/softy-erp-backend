@@ -36,3 +36,16 @@ This document outlines the standard operating procedures (SOPs) for responding t
 **Response**:
 1. Verify external service status (e.g., is Slack down?).
 2. Check network connectivity from the container.
+
+### DbPoolWaitingClients / DbPoolSaturationHigh
+**Description**: Node Postgres pool waiting &gt; 0 for 5m, or saturation &gt; 85% for 5m (`softy_db_pool_*`).
+**Impact**: Medium→High. Latency spikes; may cascade into 5xx.
+**Response**: Follow [`docs/performance/POOL_SIZING.md`](../../../docs/performance/POOL_SIZING.md).
+
+### OutboxPendingAgeHigh / OutboxPendingBacklog
+**Description**: `softy_outbox_pending_age_p95_seconds` &gt; 60s for 5m, or pending count &gt; 500 for 10m.
+**Impact**: Medium. Async side effects (mail/notifications/webhooks/finance consumers) lag journey freshness SLO.
+**Response**:
+1. Confirm outbox relay + BullMQ workers healthy.
+2. Check durable kill switches / DLQ — [`docs/ops/OUTBOX_OPERATIONS.md`](../../../docs/ops/OUTBOX_OPERATIONS.md).
+3. Replay DLQ or kill-switch misses if needed (`npm run outbox:dlq-replay`).

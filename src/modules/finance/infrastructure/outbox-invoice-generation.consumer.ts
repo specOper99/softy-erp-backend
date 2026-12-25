@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import {
   DURABLE_INVOICE_EVENTS_FLAG,
@@ -60,10 +60,16 @@ export class OutboxInvoiceGenerationConsumer {
           return;
         }
 
-        await this.invoiceService.createInvoice(bookingId);
+        try {
+          await this.invoiceService.createInvoice(bookingId);
+          this.logger.log(`Invoice generated for booking ${bookingId} (${envelope.eventId})`);
+        } catch (error) {
+          // The booking was cancelled before this event was handled. Retrying cannot change that.
+          if (!(error instanceof ConflictException)) throw error;
+          this.logger.warn(`No invoice for booking ${bookingId}: it is no longer confirmed (${envelope.eventId})`);
+        }
 
         await this.consumerInbox.recordProcessed(CONSUMER_NAME, envelope.eventId, manager);
-        this.logger.log(`Invoice generated for booking ${bookingId} (${envelope.eventId})`);
       }),
     );
   }

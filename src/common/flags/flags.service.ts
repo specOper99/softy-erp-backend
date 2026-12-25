@@ -50,10 +50,11 @@ export class FlagsService implements OnModuleInit, OnModuleDestroy {
    * @param context Optional context (userId, tenantId, etc.) for strategy evaluation.
    * @param defaultValue Default value if Unleash is down (default: false).
    */
-  isEnabled(feature: string, context: Context = {}, defaultValue = false): boolean {
+  isEnabled(feature: string, context?: Context, defaultValue = false): boolean {
+    const flagContext = context ?? {};
     if (!this.unleashInstance) {
       return defaultValue;
     }
-    return this.unleashInstance.isEnabled(feature, context, defaultValue);
+    return this.unleashInstance.isEnabled(feature, flagContext, defaultValue);
   }
 }

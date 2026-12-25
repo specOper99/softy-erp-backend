@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsEnum, IsOptional } from 'class-validator';
-import { NotificationFrequency, NotificationType } from '../../domain/enums/notification.enum';
+import { NotificationFrequency, NotificationType, OFFERED_FREQUENCIES } from '../../domain/enums/notification.enum';
 
 export class UpdateNotificationPreferenceDto {
   @ApiProperty({ enum: NotificationType, description: 'Notification type to configure' })
@@ -17,8 +17,8 @@ export class UpdateNotificationPreferenceDto {
   @IsOptional()
   inAppEnabled?: boolean;
 
-  @ApiPropertyOptional({ enum: NotificationFrequency, description: 'Digest frequency for email delivery' })
-  @IsEnum(NotificationFrequency)
+  @ApiPropertyOptional({ enum: OFFERED_FREQUENCIES, description: 'Whether email is sent at once or not at all' })
+  @IsEnum(OFFERED_FREQUENCIES)
   @IsOptional()
   frequency?: NotificationFrequency;
 }

@@ -94,7 +94,7 @@ export class PasswordService {
   async resetPassword(
     token: string,
     newPassword: string,
-    onResetComplete?: (userId: string) => Promise<void>,
+    onResetComplete?: (user: User) => Promise<void>,
   ): Promise<void> {
     const tokenHash = this.hashResetToken(token);
 
@@ -117,9 +117,9 @@ export class PasswordService {
 
     await this.passwordResetRepository.update({ id: resetToken.id }, { used: true });
 
-    // Callback to logout all sessions
+    // Signs out all sessions and lifts the login lockout
     if (onResetComplete) {
-      await onResetComplete(user.id);
+      await onResetComplete(user);
     }
 
     this.logger.log({

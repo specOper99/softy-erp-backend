@@ -31,7 +31,7 @@
   "refund_only_confirmed_or_completed": "Les remboursements ne sont autorisés que pour les réservations confirmées ou terminées",
   "refund_exceeds_amount_paid": "Le montant du remboursement dépasse le montant payé",
   "payment_only_confirmed_or_completed": "Les paiements ne sont autorisés que pour les réservations confirmées ou terminées",
-  "payment_idempotency_conflict": "Cette clé d'idempotence de paiement a déjà été utilisée pour une autre réservation",
+  "payment_idempotency_conflict": "Cette clé d'idempotence a déjà été utilisée pour un autre paiement ou remboursement",
   "payment_exceeds_balance_due": "Le montant du paiement dépasse le solde restant dû",
   "payment_amount_must_be_positive": "Le montant du paiement doit être supérieur à zéro",
   "already_fully_paid": "La réservation est déjà entièrement payée",
@@ -40,5 +40,8 @@
   "reject_draft_only": "Seules les réservations DRAFT peuvent être rejetées",
   "processing_type_package_mismatch": "Un ou plusieurs types de traitement sélectionnés n'appartiennent pas au forfait choisi",
   "listing_not_found": "Annonce non trouvée",
-  "staff_conflict": "Le créneau horaire sélectionné a un conflit de planification du personnel. Veuillez choisir un autre horaire."
+  "staff_conflict": "Le créneau horaire sélectionné a un conflit de planification du personnel. Veuillez choisir un autre horaire.",
+  "services_locked_after_confirm": "Les services ne peuvent être modifiés que tant que la réservation est un brouillon",
+  "delete_requires_cancel": "Seul un brouillon sans paiement peut être supprimé. Annulez plutôt cette réservation.",
+  "assigned_staff_conflict": "Le personnel affecté à cette réservation a une autre réservation ou est en congé à ce moment-là"
 }

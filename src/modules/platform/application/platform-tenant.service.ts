@@ -397,7 +397,7 @@ export class PlatformTenantService {
 
     if (
       tenant.status === TenantStatus.PENDING_DELETION &&
-      tenant.deletionScheduledAt &&
+      tenant.deletionScheduledAt != null &&
       tenant.deletionScheduledAt.getTime() <= Date.now()
     ) {
       throw new BadRequestException('tenants.deletion_cancellation_window_closed');
@@ -543,16 +543,12 @@ export class PlatformTenantService {
   ): Promise<Tenant> {
     const scheduleDate = dto.scheduleFor ? new Date(dto.scheduleFor) : new Date(Date.now() + DEFAULT_DELETION_GRACE_MS);
 
+    const tenant = await this.getTenant(tenantId);
+
     // Satisfies check-lifecycle-completeness: records lifecycle event via scheduleTenantDeletion -> recordLifecycleEvent
     const result = await this.scheduleTenantDeletion(tenantId, scheduleDate, platformUserId, reason, ipAddress);
-    if (!result) {
-      throw new NotFoundException({
-        code: 'platform.tenant_not_found',
-        args: { tenantId },
-      });
-    }
-
-    return result;
+    // The date had passed, so the tenant is gone already: answer with its last known state.
+    return result ?? Object.assign(tenant, { status: TenantStatus.DELETED, deletionScheduledAt: scheduleDate });
   }
 
   async cancelScheduledDeletion(

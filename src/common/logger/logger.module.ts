@@ -34,6 +34,19 @@ const correlationFormat = winston.format((info) => {
   return info;
 });
 
+function formatLogBracket(value: unknown, maxLen?: number): string {
+  const raw = typeof value === 'string' ? value : JSON.stringify(value);
+  return maxLen === undefined ? raw : raw.substring(0, maxLen);
+}
+
+function formatDevLogLine(info: winston.Logform.TransformableInfo): string {
+  const { level, message, timestamp, correlationId, context, ...meta } = info;
+  const corrId = correlationId ? `[${formatLogBracket(correlationId, 8)}]` : '';
+  const ctx = context ? `[${formatLogBracket(context)}]` : '';
+  const metaStr = Object.keys(meta).length ? JSON.stringify(meta) : '';
+  return `${String(timestamp)} ${String(level)} ${corrId}${ctx} ${String(message)} ${metaStr}`;
+}
+
 @Global()
 @Module({
   imports: [
@@ -50,26 +63,7 @@ const correlationFormat = winston.format((info) => {
             sanitizeFormat(),
             isProduction
               ? winston.format.json()
-              : winston.format.combine(
-                  winston.format.colorize(),
-                  winston.format.printf(
-                    ({
-                      level,
-                      message,
-                      timestamp,
-                      correlationId,
-                      context,
-                      ...meta
-                    }: winston.Logform.TransformableInfo) => {
-                      const corrId = correlationId
-                        ? `[${typeof correlationId === 'string' ? correlationId.substring(0, 8) : JSON.stringify(correlationId).substring(0, 8)}]`
-                        : '';
-                      const ctx = context ? `[${typeof context === 'string' ? context : JSON.stringify(context)}]` : '';
-                      const metaStr = Object.keys(meta).length ? JSON.stringify(meta) : '';
-                      return `${String(timestamp)} ${String(level)} ${corrId}${ctx} ${String(message)} ${metaStr}`;
-                    },
-                  ),
-                ),
+              : winston.format.combine(winston.format.colorize(), winston.format.printf(formatDevLogLine)),
           ),
           transports: [
             new winston.transports.Console(),

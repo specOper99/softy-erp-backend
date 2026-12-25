@@ -16,5 +16,7 @@
   "complete_no_assignee": "Impossible de terminer la tâche : aucun utilisateur affecté",
   "not_assigned": "La tâche n'est pas affectée",
   "modify_forbidden": "Modification de cette tâche non autorisée",
-  "invalid_due_date_filter": "Valeur de filtre de date d'échéance invalide. Utilisez le format ISO 8601."
+  "invalid_due_date_filter": "Valeur de filtre de date d'échéance invalide. Utilisez le format ISO 8601.",
+  "cannot_change_assignment_status": "Impossible de modifier l'affectation : la tâche a le statut {status}",
+  "staff_time_conflict": "Cet utilisateur a une autre réservation ou est en congé à ce moment-là"
 }

@@ -219,7 +219,7 @@ export default function (data) {
 
     // Test 5: Assign tasks (if any exist)
     const bookingDetails = JSON.parse(getBookingRes.body);
-    if (bookingDetails.tasks && bookingDetails.tasks.length > 0) {
+    if (bookingDetails.tasks?.length > 0) {
         const taskId = bookingDetails.tasks[0].id;
 
         // Get current user to assign task

@@ -680,8 +680,6 @@ export function createMockRecurringTransaction(
     status: 'ACTIVE', // RecurringStatus.ACTIVE
     nextRunDate: new Date(),
     runCount: 0,
-    calculateNextRunDate: jest.fn().mockReturnValue(new Date()),
-    isComplete: jest.fn().mockReturnValue(false),
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

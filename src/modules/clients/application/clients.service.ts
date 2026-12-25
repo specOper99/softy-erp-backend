@@ -1,6 +1,7 @@
+import { streamQueryRows } from '../../../common/utils/query-stream.util';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
-import { Readable } from 'stream';
+import { Readable } from 'node:stream';
 import { DataSource } from 'typeorm';
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
 import { ExportService } from '../../../common/services/export.service';
@@ -52,7 +53,7 @@ export class ClientsService {
           firstName: saved.name.split(' ')[0] || saved.name,
           lastName: saved.name.split(' ').slice(1).join(' ') || '',
           phone: saved.phone,
-          tags: saved.tags || [],
+          tags: saved.tags ?? [],
           createdAt: saved.createdAt,
         },
       });
@@ -68,7 +69,7 @@ export class ClientsService {
         savedClient.name.split(' ')[0] || savedClient.name,
         savedClient.name.split(' ').slice(1).join(' ') || '',
         savedClient.phone,
-        savedClient.tags || [],
+        savedClient.tags ?? [],
         savedClient.createdAt,
       ),
     );
@@ -77,32 +78,52 @@ export class ClientsService {
   }
 
   async findAll(
-    query: { getSkip(): number; getTake(): number; search?: string } = { getSkip: () => 0, getTake: () => 20 },
+    query?: { getSkip(): number; getTake(): number; search?: string; includeDeleted?: boolean },
     tags?: string[],
   ): Promise<Client[]> {
+    const resolvedQuery = query ?? {
+      getSkip: () => 0,
+      getTake: () => 20,
+    };
     const queryBuilder = this.clientRepository
       .createQueryBuilder('client')
       // Tenant scoping handled by repository
       .orderBy('client.createdAt', 'DESC')
-      .skip(query.getSkip())
-      .take(query.getTake());
+      .skip(resolvedQuery.getSkip())
+      .take(resolvedQuery.getTake());
+
+    if (resolvedQuery.includeDeleted) {
+      queryBuilder.withDeleted();
+    }
 
     // Text search across name, email, and phone
-    if (query.search) {
-      const trimmed = query.search.trim();
+    if (resolvedQuery.search) {
+      const trimmed = resolvedQuery.search.trim();
       if (trimmed.length >= 1) {
-        applyIlikeSearch(queryBuilder, ['client.name', 'client.email', 'client.phone', 'client.phone2'], trimmed);
+        applyIlikeSearch(queryBuilder, ['client.name', 'client.email', 'client.phone', 'client.phone2'], trimmed, {
+          phoneColumns: ['client.phone', 'client.phone2'],
+        });
       }
     }
 
     // Filter by tags if provided (JSONB array containment)
-    if (tags && tags.length > 0) {
+    if ((tags?.length ?? 0) > 0) {
       queryBuilder.andWhere('client.tags @> :tags', {
         tags: JSON.stringify(tags),
       });
     }
 
     return queryBuilder.getMany();
+  }
+
+  async findDeleted(limit = 50): Promise<Client[]> {
+    return this.clientRepository
+      .createQueryBuilder('client')
+      .withDeleted()
+      .andWhere('client.deletedAt IS NOT NULL')
+      .orderBy('client.deletedAt', 'DESC')
+      .take(limit)
+      .getMany();
   }
 
   async findById(id: string): Promise<Client> {
@@ -202,7 +223,7 @@ export class ClientsService {
     return savedClient;
   }
 
-  async delete(id: string): Promise<void> {
+  async delete(id: string, deletedBy?: string): Promise<void> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     const client = await this.findById(id);
 
@@ -217,6 +238,8 @@ export class ClientsService {
     }
 
     const deletedAt = new Date();
+    client.deletedBy = deletedBy ?? null;
+
     await this.dataSource.transaction(async (manager) => {
       await manager.softRemove(Client, client);
 
@@ -231,6 +254,7 @@ export class ClientsService {
           tenantId,
           email: client.email,
           deletedAt: deletedAt.toISOString(),
+          deletedBy: deletedBy ?? null,
         },
       });
     });
@@ -242,12 +266,33 @@ export class ClientsService {
       entityName: 'Client',
       entityId: id,
       oldValues: { name: client.name, email: client.email },
-      newValues: {},
+      newValues: { deletedBy: deletedBy ?? null },
     });
   }
 
+  async restore(id: string): Promise<Client> {
+    const client = await this.clientRepository.findOneWithDeleted({ where: { id } });
+    if (!client?.deletedAt) {
+      throw new NotFoundException('booking.client_not_found');
+    }
+
+    await this.clientRepository.restore({ id });
+    client.deletedAt = null;
+    client.deletedBy = null;
+    await this.clientRepository.save(client);
+
+    await this.auditService.log({
+      action: 'RESTORE',
+      entityName: 'Client',
+      entityId: id,
+      newValues: { restored: true },
+    });
+
+    return this.findById(id);
+  }
+
   async getClientExportStream(): Promise<Readable> {
-    return (
+    return streamQueryRows(
       this.clientRepository
         .createQueryBuilder('client')
         .leftJoin(Booking, 'booking', 'booking.clientId = client.id AND booking.tenantId = client.tenantId')
@@ -263,8 +308,7 @@ export class ClientsService {
         ])
         .addSelect('COUNT(booking.id)', 'bookingCount')
         .groupBy('client.id')
-        .orderBy('client.createdAt', 'DESC')
-        .stream()
+        .orderBy('client.createdAt', 'DESC'),
     );
   }
 
@@ -281,7 +325,7 @@ export class ClientsService {
       client_phone: string | null;
       client_phone2: string | null;
       client_notes: string | null;
-      client_createdAt: Date;
+      client_created_at: Date;
       bookingCount: string;
     }
 
@@ -298,7 +342,7 @@ export class ClientsService {
         phone2: row.client_phone2 || '',
         notes: row.client_notes || '',
         bookingCount: Number(row.bookingCount) || 0,
-        createdAt: row.client_createdAt,
+        createdAt: row.client_created_at,
       }),
     );
   }

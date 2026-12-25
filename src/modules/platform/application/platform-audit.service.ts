@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { resolveRangeEnd, resolveRangeStart } from '../../finance/domain/helpers/calendar-date.util';
 import { PlatformAuditLog } from '../domain/entities/platform-audit-log.entity';
 import { PlatformAction } from '../domain/enums/platform-action.enum';
 
@@ -64,15 +65,13 @@ export class PlatformAuditService {
     }
   }
 
-  /**
-   * Query audit logs with filters
-   */
+  /** Query audit logs with filters. A bare end date includes that whole day (UTC). */
   async findAll(options: {
     platformUserId?: string;
     action?: PlatformAction;
     targetTenantId?: string;
-    startDate?: Date;
-    endDate?: Date;
+    startDate?: string;
+    endDate?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ logs: PlatformAuditLog[]; total: number }> {
@@ -85,7 +84,11 @@ export class PlatformAuditService {
         ? Math.max(0, Math.trunc(options.offset))
         : 0;
 
-    const qb = this.auditLogRepository.createQueryBuilder('log').leftJoinAndSelect('log.platformUser', 'user');
+    const qb = this.auditLogRepository
+      .createQueryBuilder('log')
+      .leftJoin('log.platformUser', 'user')
+      // Who acted, without their sign-in and lockout details.
+      .addSelect(['user.id', 'user.email', 'user.fullName']);
 
     if (options.platformUserId) {
       qb.andWhere('log.platformUserId = :userId', {
@@ -105,13 +108,13 @@ export class PlatformAuditService {
 
     if (options.startDate) {
       qb.andWhere('log.performedAt >= :startDate', {
-        startDate: options.startDate,
+        startDate: resolveRangeStart(options.startDate, 'UTC'),
       });
     }
 
     if (options.endDate) {
-      qb.andWhere('log.performedAt <= :endDate', {
-        endDate: options.endDate,
+      qb.andWhere('log.performedAt < :endDate', {
+        endDate: resolveRangeEnd(options.endDate, 'UTC'),
       });
     }
 

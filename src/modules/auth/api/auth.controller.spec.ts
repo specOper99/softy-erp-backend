@@ -9,6 +9,9 @@ import { Role } from '../../users/domain/enums/role.enum';
 import { AuthController } from './auth.controller';
 import { AuthService } from '../application/auth.service';
 import type { LogoutDto } from './dto';
+import { TEST_SECRETS } from '../../../../test/secrets';
+
+const FIXTURE_PASSWORD = TEST_SECRETS.PASSWORD;
 
 describe('AuthController', () => {
   let controller: AuthController;
@@ -84,7 +87,7 @@ describe('AuthController', () => {
     it('should call authService.register', async () => {
       const dto = {
         email: 'test@example.com',
-        password: 'password',
+        password: FIXTURE_PASSWORD,
         companyName: 'Test Co',
       };
       const result = await controller.register(dto, mockRequest, mockIp);
@@ -98,7 +101,7 @@ describe('AuthController', () => {
     it('should handle missing user-agent', async () => {
       const dto = {
         email: 'test@example.com',
-        password: 'password',
+        password: FIXTURE_PASSWORD,
         companyName: 'Test Co',
       };
       const req = { headers: {} } as unknown as Request;
@@ -111,7 +114,7 @@ describe('AuthController', () => {
     it('should propagate errors', async () => {
       const dto = {
         email: 'test@example.com',
-        password: 'password',
+        password: FIXTURE_PASSWORD,
         companyName: 'c',
       };
       (authService.register as jest.Mock).mockRejectedValue(new Error('Service Error'));
@@ -121,7 +124,7 @@ describe('AuthController', () => {
 
   describe('login', () => {
     it('should call authService.login', async () => {
-      const dto = { email: 'test@example.com', password: 'password' };
+      const dto = { email: 'test@example.com', password: FIXTURE_PASSWORD };
       const result = await controller.login(dto, mockRequest, mockIp);
       expect(authService.login).toHaveBeenCalledWith(dto, {
         userAgent: 'test-agent',
@@ -131,7 +134,7 @@ describe('AuthController', () => {
     });
 
     it('should propagate errors', async () => {
-      const dto = { email: 'test@example.com', password: 'password' };
+      const dto = { email: 'test@example.com', password: FIXTURE_PASSWORD };
       (authService.login as jest.Mock).mockRejectedValue(new Error('Login Failed'));
       await expect(controller.login(dto, mockRequest, mockIp)).rejects.toThrow('Login Failed');
     });
@@ -178,7 +181,7 @@ describe('AuthController', () => {
 
   describe('getSessions', () => {
     it('should return active sessions', async () => {
-      const result = await controller.getSessions(mockUser);
+      const result = await controller.getSessions(mockUser, mockRequest);
       expect(authService.getActiveSessions).toHaveBeenCalledWith(mockUser.id);
       expect(result).toEqual([]);
     });
@@ -202,9 +205,10 @@ describe('AuthController', () => {
         toSessionInfo: jest.fn().mockReturnValue({ id: 's1' }),
       };
       (authService.getActiveSessions as jest.Mock).mockResolvedValue([mockSession]);
-      const result = await controller.getSessions({ id: 'u-1' } as User);
+      const request = { tokenClaims: { sessionId: 's1' } } as never;
+      const result = await controller.getSessions({ id: 'u-1' } as User, request);
       expect(result).toHaveLength(1);
-      expect(result[0]!.id).toBe('s1');
+      expect(result[0]).toMatchObject({ id: 's1', isCurrent: true });
     });
   });
 });

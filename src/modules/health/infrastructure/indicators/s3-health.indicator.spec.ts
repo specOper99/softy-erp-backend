@@ -1,7 +1,7 @@
 import type { HeadBucketCommandOutput } from '@aws-sdk/client-s3';
 import { HeadBucketCommand } from '@aws-sdk/client-s3';
 import { ConfigService } from '@nestjs/config';
-import { HealthCheckError } from '@nestjs/terminus';
+import { HealthIndicatorService } from '@nestjs/terminus';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { S3HealthIndicator } from './s3-health.indicator';
@@ -34,6 +34,7 @@ describe('S3HealthIndicator', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         S3HealthIndicator,
+        HealthIndicatorService,
         {
           provide: ConfigService,
           useValue: {
@@ -66,15 +67,20 @@ describe('S3HealthIndicator', () => {
       expect(mockSend).toHaveBeenCalledWith(expect.any(HeadBucketCommand));
     });
 
-    it('should throw HealthCheckError if S3 check fails', async () => {
+    it('should return down status if S3 check fails', async () => {
       mockSend.mockRejectedValue(new Error('Connection error'));
 
-      await expect(indicator.isHealthy('s3')).rejects.toThrow(HealthCheckError);
+      const result = await indicator.isHealthy('s3');
+      expect(result).toEqual({
+        s3: { status: 'down', message: 'Connection error' },
+      });
     });
 
     it('should handle non-Error rejection', async () => {
       mockSend.mockRejectedValue('String Error');
-      await expect(indicator.isHealthy('s3')).rejects.toThrow('s3 check failed');
+      const result = await indicator.isHealthy('s3');
+      expect(result.s3.status).toBe('down');
+      expect(result.s3).toMatchObject({ message: expect.any(String) });
     });
   });
 
@@ -83,6 +89,7 @@ describe('S3HealthIndicator', () => {
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           S3HealthIndicator,
+          HealthIndicatorService,
           {
             provide: ConfigService,
             useValue: {
@@ -93,10 +100,7 @@ describe('S3HealthIndicator', () => {
       }).compile();
 
       const instance = module.get<S3HealthIndicator>(S3HealthIndicator);
-      // Access private properties to verify (via any cast or testing behavior)
       expect(instance).toBeDefined();
-      // Since properties are private, we can verify behavior if possible, or assume branch executed.
-      // But coverage will show hit.
     });
   });
 });

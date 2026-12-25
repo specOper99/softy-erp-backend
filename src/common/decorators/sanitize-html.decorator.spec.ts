@@ -3,38 +3,28 @@ import { SanitizeHtml } from './sanitize-html.decorator';
 
 class TestDto {
   @SanitizeHtml()
-  content: string;
-
-  @SanitizeHtml({ allowedTags: ['b'] })
-  restrictedContent: string;
+  content: unknown;
 }
 
+const clean = (content: unknown) => plainToInstance(TestDto, { content }).content;
+
 describe('SanitizeHtml Decorator', () => {
-  it('should sanitize HTML keeping default safe tags', () => {
-    const input = {
-      content: '<p>Hello <script>alert("xss")</script><b>World</b></p>',
-    };
-    const result = plainToInstance(TestDto, input);
-
-    expect(result.content).toBe('<p>Hello <b>World</b></p>');
-    expect(result.content).not.toContain('<script>');
+  it('removes tags, and scripts with their content', () => {
+    expect(clean('<p>Hello <script>alert("xss")</script><b onclick="x()">World</b></p>')).toBe('Hello World');
   });
 
-  it('should ignore non-string values', () => {
-    const input = { content: 123 };
-    const result = plainToInstance(TestDto, input);
-    expect(result.content).toBe(123);
+  it.each(['زينب & علي', 'Tom & "Jerry" <3', "O'Brien", '5 < 6 > 4', 'https://x.test/?a=1&copy=2'])(
+    'keeps %s as typed',
+    (text) => {
+      expect(clean(text)).toBe(text);
+    },
+  );
+
+  it('repairs text that was stored encoded', () => {
+    expect(clean('Tom &amp; Jerry &lt;3')).toBe('Tom & Jerry <3');
   });
 
-  it('should respect custom options', () => {
-    const input = { restrictedContent: '<p>Hello <b>World</b></p>' };
-    const result = plainToInstance(TestDto, input);
-    expect(result.restrictedContent).toBe('Hello <b>World</b>');
-  });
-
-  it('should handle null/undefined gracefully', () => {
-    const input = { content: null };
-    const result = plainToInstance(TestDto, input);
-    expect(result.content).toBeNull();
+  it.each([123, null])('ignores %s', (value) => {
+    expect(clean(value)).toBe(value);
   });
 });

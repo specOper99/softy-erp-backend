@@ -1,18 +1,25 @@
 import { ISendMailOptions, MailerService } from '@nestjs-modules/mailer';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { InjectRepository } from '@nestjs/typeorm';
 import * as CircuitBreaker from 'opossum';
 import pRetry from 'p-retry';
+import { Repository } from 'typeorm';
 import { I18nService } from '../../../common/i18n';
+import { TenantContextService } from '../../../common/services/tenant-context.service';
+import { MathUtils } from '../../../common/utils/math.utils';
 import { redactEmail } from '../../../common/utils/error.util';
+import { Tenant } from '../../tenants/domain/entities/tenant.entity';
 import {
   BookingEmailData,
   BookingRescheduledStaffEmailData,
+  CancellationEmailData,
   EmailResult,
   EmailVerificationEmailData,
   MagicLinkEmailData,
   NewDeviceLoginEmailData,
   PasswordResetEmailData,
+  PaymentReceiptEmailData,
   PayrollEmailData,
   SuspiciousActivityEmailData,
   TaskAssignmentEmailData,
@@ -33,6 +40,9 @@ export class MailSenderService {
     private readonly i18n: I18nService,
     @Inject('CIRCUIT_BREAKER_MAIL')
     private readonly breaker: CircuitBreaker,
+    @Optional()
+    @InjectRepository(Tenant)
+    private readonly tenantRepository?: Repository<Tenant>,
   ) {
     this.isEnabled = !!this.configService.get('MAIL_USER');
   }
@@ -45,6 +55,11 @@ export class MailSenderService {
     resolvedTemplate?: { template?: string; html?: string };
     context: Record<string, unknown>;
   }): Promise<EmailResult> {
+    if (!params.to?.trim()) {
+      this.logger.log(`${params.logLabel} skipped: no recipient address`);
+      return { success: false, email: '', error: 'no recipient' };
+    }
+
     if (!this.isEnabled) {
       this.logger.log(`[DEV] ${params.logLabel} to ${redactEmail(params.to)}`, params.context);
       return { success: true, email: params.to };
@@ -90,6 +105,7 @@ export class MailSenderService {
   }
 
   async sendBookingConfirmation(data: BookingEmailData, locale = 'en'): Promise<EmailResult> {
+    const { currency } = await this.getTenant();
     const templateData = await this.templateService.resolveTemplate('booking-confirmation', 'booking-confirmation', {
       clientName: data.clientName,
     });
@@ -107,7 +123,7 @@ export class MailSenderService {
           clientName: data.clientName,
           eventDate: this.templateService.formatDate(data.eventDate),
           packageName: data.packageName,
-          totalPrice: this.templateService.formatCurrency(data.totalPrice),
+          totalPrice: this.templateService.formatCurrency(data.totalPrice, currency),
           bookingId: data.bookingId,
         }),
         locale,
@@ -116,6 +132,7 @@ export class MailSenderService {
   }
 
   async sendTaskAssignment(data: TaskAssignmentEmailData, locale = 'en'): Promise<EmailResult> {
+    const { currency } = await this.getTenant();
     return this.sendEmail({
       to: data.employeeEmail,
       subject: this.i18n.translate('email.subjects.taskAssigned', {
@@ -130,7 +147,7 @@ export class MailSenderService {
           processingType: data.processingType,
           clientName: data.clientName,
           eventDate: this.templateService.formatDate(data.eventDate),
-          commission: this.templateService.formatCurrency(data.commission),
+          commission: this.templateService.formatCurrency(data.commission, currency),
         }),
         locale,
       ),
@@ -167,6 +184,7 @@ export class MailSenderService {
   }
 
   async sendPayrollNotification(data: PayrollEmailData, locale = 'en'): Promise<EmailResult> {
+    const { currency } = await this.getTenant();
     return this.sendEmail({
       to: data.employeeEmail,
       subject: this.i18n.translate('email.subjects.payrollProcessed', { lang: locale }),
@@ -175,14 +193,83 @@ export class MailSenderService {
       context: this.templateService.sanitizeContext(
         this.templateService.buildCommonContext({
           employeeName: data.employeeName,
-          baseSalary: this.templateService.formatCurrency(data.baseSalary),
-          commission: this.templateService.formatCurrency(data.commission),
-          totalPayout: this.templateService.formatCurrency(data.totalPayout),
+          baseSalary: this.templateService.formatCurrency(data.baseSalary, currency),
+          commission: this.templateService.formatCurrency(data.commission, currency),
+          totalPayout: this.templateService.formatCurrency(data.totalPayout, currency),
           payrollDate: this.templateService.formatDate(data.payrollDate),
         }),
         locale,
       ),
     });
+  }
+
+  async sendPaymentReceipt(data: PaymentReceiptEmailData, locale = 'en'): Promise<EmailResult> {
+    const tenant = await this.getTenant();
+    const money = (amount: number) => this.templateService.formatCurrency(amount, tenant.currency);
+    const remaining = Math.max(0, MathUtils.subtract(data.totalPrice, data.amountPaid));
+    const context = this.templateService.sanitizeContext(
+      this.templateService.buildCommonContext({
+        clientName: data.clientName,
+        bookingId: data.bookingId,
+        eventDate: this.templateService.formatDate(data.eventDate),
+        paymentMethod: data.paymentMethod,
+        reference: data.reference,
+        paymentDate: this.templateService.formatDate(data.paidAt ?? new Date()),
+        amount: money(data.amount),
+        totalPrice: money(data.totalPrice),
+        // amountPaid is the running total and already includes this payment.
+        previouslyPaid: money(Math.max(0, MathUtils.subtract(data.amountPaid, data.amount))),
+        remainingBalance: money(remaining),
+        isFullyPaid: remaining === 0,
+        tenantName: tenant.name,
+      }),
+      locale,
+    );
+
+    return this.sendEmail({
+      to: data.to,
+      subject: this.i18n.translate('email.subjects.paymentReceived', { lang: locale }),
+      logLabel: 'Payment receipt',
+      resolvedTemplate: await this.templateService.resolveTemplate('payment-received', 'payment-received', context),
+      context,
+    });
+  }
+
+  async sendCancellationEmail(data: CancellationEmailData, locale = 'en'): Promise<EmailResult> {
+    const tenant = await this.getTenant();
+    // amountPaid is what the studio still held on cancelling; refundAmount was paid back before. Zeros are left out.
+    const money = (amount: number) =>
+      amount > 0 ? this.templateService.formatCurrency(amount, tenant.currency) : null;
+    const context = this.templateService.sanitizeContext(
+      this.templateService.buildCommonContext({
+        clientName: data.clientName,
+        bookingId: data.bookingId,
+        eventDate: this.templateService.formatDate(data.eventDate),
+        cancelledAt: this.templateService.formatDate(data.cancelledAt),
+        daysBeforeEvent: data.daysBeforeEvent,
+        cancellationReason: data.cancellationReason,
+        amountPaid: money(data.amountPaid),
+        refundAmount: money(data.refundAmount),
+        refundPercentage: data.refundPercentage,
+        tenantName: tenant.name,
+      }),
+      locale,
+    );
+
+    return this.sendEmail({
+      to: data.to,
+      subject: this.i18n.translate('email.subjects.bookingCancelled', { lang: locale }),
+      logLabel: 'Booking cancellation',
+      resolvedTemplate: await this.templateService.resolveTemplate('booking-cancelled', 'booking-cancelled', context),
+      context,
+    });
+  }
+
+  /** Studio name and currency for the current tenant. */
+  private async getTenant(): Promise<{ name: string; currency?: string }> {
+    const tenantId = TenantContextService.getTenantId();
+    const tenant = tenantId ? await this.tenantRepository?.findOne({ where: { id: tenantId } }) : null;
+    return { name: tenant?.name ?? this.templateService.getCompanyName(), currency: tenant?.baseCurrency };
   }
 
   async sendMagicLink(data: MagicLinkEmailData, locale = 'en'): Promise<EmailResult> {
@@ -294,9 +381,9 @@ export class MailSenderService {
     });
   }
 
-  private buildAuthLink(baseUrl: string, path: string, token: string, query: Record<string, string> = {}): string {
+  private buildAuthLink(baseUrl: string, path: string, token: string, query?: Record<string, string>): string {
     const url = new URL(path, baseUrl);
-    for (const [key, value] of Object.entries(query)) {
+    for (const [key, value] of Object.entries(query ?? {})) {
       url.searchParams.set(key, value);
     }
 

@@ -5,6 +5,8 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -102,6 +104,7 @@ export class PlatformTenantsController {
   }
 
   @Post(':id/suspend')
+  @HttpCode(HttpStatus.OK)
   @RequirePlatformPermissions(PlatformPermission.TENANTS_SUSPEND)
   @ApiOperation({ summary: 'Suspend tenant' })
   @ApiParam({ name: 'id', description: 'Tenant UUID' })
@@ -116,6 +119,7 @@ export class PlatformTenantsController {
   }
 
   @Post(':id/reactivate')
+  @HttpCode(HttpStatus.OK)
   @RequirePlatformPermissions(PlatformPermission.TENANTS_SUSPEND)
   @ApiOperation({ summary: 'Reactivate tenant' })
   @ApiParam({ name: 'id', description: 'Tenant UUID' })
@@ -130,6 +134,7 @@ export class PlatformTenantsController {
   }
 
   @Post(':id/lock')
+  @HttpCode(HttpStatus.OK)
   @RequirePlatformPermissions(PlatformPermission.TENANTS_LOCK)
   @RequireReason()
   @UseGuards(RequireReasonGuard)
@@ -147,7 +152,10 @@ export class PlatformTenantsController {
   @ApiOperation({ summary: 'Schedule tenant deletion' })
   @ApiParam({ name: 'id', description: 'Tenant UUID' })
   @ApiQuery({ name: 'reason', required: false, description: 'Deletion reason when body cannot be sent' })
-  @ApiResponse({ status: 200, description: 'Deletion scheduled' })
+  @ApiResponse({
+    status: 200,
+    description: 'Deletion scheduled, or already done (status DELETED) if the date has passed',
+  })
   async deleteTenant(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DeleteTenantDto,
@@ -157,6 +165,7 @@ export class PlatformTenantsController {
   }
 
   @Post(':id/cancel-deletion')
+  @HttpCode(HttpStatus.OK)
   @RequirePlatformPermissions(PlatformPermission.TENANTS_DELETE)
   @RequireReason()
   @UseGuards(RequireReasonGuard)

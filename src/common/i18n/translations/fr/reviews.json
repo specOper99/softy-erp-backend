@@ -1,0 +1,6 @@
+{
+  "not_found": "Avis introuvable",
+  "duplicate_for_booking": "Un avis existe déjà pour ce client et cette réservation",
+  "cannot_reopen": "Impossible de rouvrir un avis modéré en PENDING",
+  "booking_not_completed": "Seules les réservations terminées peuvent être évaluées"
+}

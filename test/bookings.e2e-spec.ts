@@ -1,19 +1,17 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
 import { seedTestDatabase } from './utils/seed-data';
 
 describe('Bookings Workflow E2E Tests', () => {
+  /** Half of the seeded package price (2000), taken on confirmation. */
+  const DEPOSIT = 1000;
   let app: INestApplication;
   let adminToken: string;
   let packageId: string;
+  let processingTypeId: string;
   let clientId: string;
   let bookingId: string;
   let tenantHost: string;
@@ -27,34 +25,7 @@ describe('Bookings Workflow E2E Tests', () => {
       throw new Error('Missing required environment variable: SEED_ADMIN_PASSWORD');
     }
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        sendBookingRescheduleNotification: jest.fn().mockResolvedValue(undefined),
-        sendPaymentReceipt: jest.fn().mockResolvedValue(undefined),
-        sendCancellationEmail: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed Test DB and Get Tenant ID
     const dataSource = app.get(DataSource);
@@ -70,12 +41,8 @@ describe('Bookings Workflow E2E Tests', () => {
 
     adminToken = loginResponse.body.data.accessToken;
 
-    // Get existing package from seed data
-    const packagesRes = await request(app.getHttpServer())
-      .get('/api/v1/packages')
-      .set('Host', tenantHost)
-      .set('Authorization', `Bearer ${adminToken}`);
-    packageId = unwrapListData<{ id: string }>(packagesRes.body)[0]?.id ?? '';
+    packageId = seedData.pkg.id;
+    processingTypeId = seedData.processingType.id;
 
     // Store tenantId for tests
     globalThis.testTenantId = tenantId;
@@ -111,6 +78,8 @@ describe('Bookings Workflow E2E Tests', () => {
           clientId,
           eventDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
           packageId,
+          processingTypeIds: [processingTypeId],
+          depositPercentage: 50,
           startTime: '10:00',
         })
         .expect(201);
@@ -139,9 +108,8 @@ describe('Bookings Workflow E2E Tests', () => {
         .expect(200);
 
       expect(response.body.data.booking.status).toBe('CONFIRMED');
-      console.log('E2E DEBUG: Confirm response:', JSON.stringify(response.body.data, null, 2));
-      expect(response.body.data.tasksCreated).toBeGreaterThan(0);
-      expect(response.body.data).toHaveProperty('transactionId');
+      expect(response.body.data.tasksCreated).toBe(1);
+      expect(response.body.data.transactionId).toEqual(expect.any(String));
     });
 
     it('Step 4: Verify Tasks were Created', async () => {
@@ -153,7 +121,7 @@ describe('Bookings Workflow E2E Tests', () => {
 
       const tasks = unwrapListData<{ bookingId: string; status: string }>(response.body);
       const bookingTasks = tasks.filter((t) => t.bookingId === bookingId);
-      expect(bookingTasks.length).toBeGreaterThan(0);
+      expect(bookingTasks).toHaveLength(1);
       expect(bookingTasks[0]!.status).toBe('PENDING');
     });
 
@@ -164,11 +132,9 @@ describe('Bookings Workflow E2E Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`)
         .expect(200);
 
-      const transactions = unwrapListData<{ type: string; bookingId: string }>(response.body);
-      console.log('E2E DEBUG: All transactions:', JSON.stringify(transactions, null, 2));
-      const incomeTransaction = transactions.find((t) => t.type === 'INCOME' && t.bookingId === bookingId);
-      console.log('E2E DEBUG: Looking for bookingId:', bookingId);
-      expect(incomeTransaction).toBeDefined();
+      const transactions = unwrapListData<{ type: string; bookingId: string; amount: number | string }>(response.body);
+      const income = transactions.filter((t) => t.type === 'INCOME' && t.bookingId === bookingId);
+      expect(income.map(({ amount }) => Number(amount))).toEqual([DEPOSIT]);
     });
 
     it('Step 6: Record Payment and Verify Atomicity (Phase 2 Logic Check)', async () => {
@@ -179,7 +145,7 @@ describe('Bookings Workflow E2E Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
           amount: paymentAmount,
-          paymentMethod: 'Credit Card',
+          paymentMethod: 'E_PAYMENT',
           reference: 'REF-TEST-123',
         })
         .expect(201);
@@ -191,7 +157,7 @@ describe('Bookings Workflow E2E Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`)
         .expect(200);
 
-      expect(Number(bookingRes.body.data.amountPaid)).toBe(paymentAmount);
+      expect(Number(bookingRes.body.data.amountPaid)).toBe(DEPOSIT + paymentAmount);
 
       // Verify Transaction was created
       const transactionsRes = await request(app.getHttpServer())
@@ -209,9 +175,6 @@ describe('Bookings Workflow E2E Tests', () => {
           t.description.includes('Payment for booking') &&
           Number(t.amount) === paymentAmount,
       );
-      if (!paymentTx) {
-        console.log('DEBUG: Failed to find payment transaction. Available:', JSON.stringify(transactions, null, 2));
-      }
       expect(paymentTx).toBeDefined();
     });
   });
@@ -234,7 +197,6 @@ describe('Bookings Workflow E2E Tests', () => {
         .patch(`/api/v1/bookings/${bookingId}/confirm`)
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${adminToken}`)
-
         .expect(400);
     });
   });

@@ -127,6 +127,7 @@ describe('vaultLoader', () => {
   });
 
   it('should ignore non-string secret values', async () => {
+    delete process.env.DB_PORT;
     process.env.VAULT_ENABLED = 'true';
     process.env.VAULT_ADDR = 'http://localhost:8200';
     process.env.VAULT_TOKEN = TEST_SECRETS.VAULT_TOKEN;

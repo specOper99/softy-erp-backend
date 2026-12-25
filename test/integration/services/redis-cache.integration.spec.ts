@@ -22,7 +22,7 @@ describe('Redis Cache Integration Tests', () => {
 
     if (cm.store && typeof cm.store.keys === 'function' && typeof cm.store.del === 'function') {
       const keys = await cm.store.keys('*');
-      if (keys && keys.length > 0) {
+      if (keys?.length > 0) {
         await cm.store.del(keys);
       }
     }

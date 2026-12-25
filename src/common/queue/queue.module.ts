@@ -7,6 +7,19 @@ import { parseEnvInt } from '../utils/env-int.util';
 
 const backgroundJobsEnabled = areBackgroundJobsEnabled();
 
+/** BullMQ connection from REDIS_URL, e.g. rediss://user:pass@host:6380/2 (TLS, database 2). */
+export function parseRedisConnection(redisUrl: string) {
+  const url = new URL(redisUrl);
+  return {
+    host: url.hostname,
+    port: parseEnvInt(url.port, 6379),
+    password: url.password || undefined,
+    username: url.username || undefined,
+    db: parseEnvInt(url.pathname.slice(1), 0),
+    ...(url.protocol === 'rediss:' ? { tls: {} } : {}),
+  };
+}
+
 /**
  * Global Queue module for background job processing using BullMQ.
  * Provides Redis-backed queues for async work like email sending and webhook delivery.
@@ -25,15 +38,7 @@ const backgroundJobsEnabled = areBackgroundJobsEnabled();
               );
             }
 
-            const url = new URL(redisUrl);
-            return {
-              connection: {
-                host: url.hostname,
-                port: parseEnvInt(url.port, 6379),
-                password: url.password || undefined,
-                username: url.username || undefined,
-              },
-            };
+            return { connection: parseRedisConnection(redisUrl) };
           },
         }),
       ]

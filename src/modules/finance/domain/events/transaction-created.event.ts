@@ -1,4 +1,3 @@
-import type { IEvent } from '@nestjs/cqrs';
 import type { Currency } from '../enums/currency.enum';
 import type { TransactionType } from '../enums/transaction-type.enum';
 
@@ -10,7 +9,7 @@ import type { TransactionType } from '../enums/transaction-type.enum';
  * - Webhook notifications to external accounting systems
  * - Analytics tracking for financial trends
  */
-export class TransactionCreatedEvent implements IEvent {
+export class TransactionCreatedEvent {
   constructor(
     public readonly transactionId: string,
     public readonly tenantId: string,

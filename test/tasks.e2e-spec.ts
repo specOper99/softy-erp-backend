@@ -1,26 +1,18 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { Task } from '../src/modules/tasks/domain/entities/task.entity';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
+import { seedBooking } from './utils/finance-harness';
 import { seedTestDatabase } from './utils/seed-data';
-
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('Tasks Module E2E Tests', () => {
   let app: INestApplication;
   let accessToken: string;
   let tenantHost: string;
+  let adminTaskId: string;
+  let staffTaskId: string;
 
   beforeAll(async () => {
     const adminPassword = process.env.SEED_ADMIN_PASSWORD;
@@ -28,31 +20,7 @@ describe('Tasks Module E2E Tests', () => {
       throw new Error('Missing required environment variable: SEED_ADMIN_PASSWORD');
     }
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: { enableImplicitConversion: true },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     const dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
@@ -65,6 +33,18 @@ describe('Tasks Module E2E Tests', () => {
     });
 
     accessToken = loginResponse.body.data?.accessToken;
+
+    const booking = await seedBooking(dataSource, seedData.tenantId);
+    const tasks = await dataSource.getRepository(Task).save(
+      [seedData.admin.id, seedData.staff.id].map((assignedUserId) => ({
+        bookingId: booking.id,
+        processingTypeId: seedData.processingType.id,
+        assignedUserId,
+        commissionSnapshot: 0,
+        tenantId: seedData.tenantId,
+      })),
+    );
+    [adminTaskId, staffTaskId] = tasks.map(({ id }) => id) as [string, string];
   });
 
   afterAll(async () => {
@@ -79,7 +59,8 @@ describe('Tasks Module E2E Tests', () => {
         .set('Authorization', `Bearer ${accessToken}`)
         .expect(200);
 
-      expect(unwrapListData(response.body)).toBeInstanceOf(Array);
+      const ids = unwrapListData<{ id: string }>(response.body).map(({ id }) => id);
+      expect(ids.sort()).toEqual([adminTaskId, staffTaskId].sort());
     });
 
     it('should fail without authentication', async () => {
@@ -95,38 +76,20 @@ describe('Tasks Module E2E Tests', () => {
         .set('Authorization', `Bearer ${accessToken}`)
         .expect(200);
 
-      expect(unwrapListData(response.body)).toBeInstanceOf(Array);
+      expect(unwrapListData<{ id: string }>(response.body).map(({ id }) => id)).toEqual([adminTaskId]);
     });
   });
 
   describe('Task Lifecycle', () => {
-    // Note: These tests require existing tasks from seed data
-    // or a booking workflow to create tasks first
-
-    it('should handle task operations without errors', async () => {
-      // Get all tasks first
-      const tasksResponse = await request(app.getHttpServer())
-        .get('/api/v1/tasks')
+    it('should return one task with its booking and client', async () => {
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/tasks/${staffTaskId}`)
         .set('Host', tenantHost)
         .set('Authorization', `Bearer ${accessToken}`)
         .expect(200);
-      const tasks = unwrapListData<{ id: string }>(tasksResponse.body);
 
-      // If there are tasks, test getting one by ID
-      if (tasks.length > 0) {
-        const taskId = tasks[0]!.id;
-
-        const response = await request(app.getHttpServer())
-          .get(`/api/v1/tasks/${taskId}`)
-          .set('Host', tenantHost)
-          .set('Authorization', `Bearer ${accessToken}`)
-          .expect(200);
-
-        // Success: booking and its client should be present if it's a booking task
-        if (response.body.data.booking) {
-          expect(response.body.data.booking).toHaveProperty('client');
-        }
-      }
+      expect(response.body.data.id).toBe(staffTaskId);
+      expect(response.body.data.booking.client.name).toBe('Client');
     });
 
     it('should return 404 for non-existent task', async () => {
@@ -140,35 +103,20 @@ describe('Tasks Module E2E Tests', () => {
 
   describe('GET /api/v1/tasks/cursor', () => {
     it('should implement cursor-based pagination', async () => {
-      const limit = 1;
-      // First page
-      const response1 = await request(app.getHttpServer())
-        .get(`/api/v1/tasks/cursor?limit=${limit}`)
-        .set('Host', tenantHost)
-        .set('Authorization', `Bearer ${accessToken}`)
-        .expect(200);
-
-      // TransformInterceptor wraps response in "data", so our object is in response.body.data
-      const result1 = response1.body.data;
-      expect(result1).toHaveProperty('data');
-      expect(result1.data).toBeInstanceOf(Array);
-      expect(result1.data.length).toBeLessThanOrEqual(limit);
-
-      if (result1.nextCursor) {
-        // Second page
-        const response2 = await request(app.getHttpServer())
-          .get(`/api/v1/tasks/cursor?limit=${limit}&cursor=${result1.nextCursor}`)
+      const page = async (cursor = '') => {
+        const response = await request(app.getHttpServer())
+          .get(`/api/v1/tasks/cursor?limit=1${cursor && `&cursor=${encodeURIComponent(cursor)}`}`)
           .set('Host', tenantHost)
           .set('Authorization', `Bearer ${accessToken}`)
           .expect(200);
+        return response.body.data as { data: Array<{ id: string }>; nextCursor: string | null };
+      };
 
-        const result2 = response2.body.data;
-        expect(result2.data).toBeInstanceOf(Array);
-        // Ensure we didn't get the same task again
-        if (result1.data.length > 0 && result2.data.length > 0) {
-          expect(result1.data[0].id).not.toBe(result2.data[0].id);
-        }
-      }
+      const first = await page();
+      expect(first.nextCursor).toBeTruthy();
+      const second = await page(first.nextCursor!);
+
+      expect([...first.data, ...second.data].map(({ id }) => id).sort()).toEqual([adminTaskId, staffTaskId].sort());
     });
   });
 });

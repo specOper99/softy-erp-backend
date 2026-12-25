@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { IsDateString, IsEnum, IsNotEmpty, IsOptional, IsString, IsUUID } from 'class-validator';
-import { PaginationDto } from '../../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../../common/dto/combined-pagination.dto';
 import { AttendanceStatus, LeaveType } from '../../domain/entities/attendance.entity';
 
 export class AttendanceResponseDto {
@@ -86,7 +86,7 @@ export class UpdateAttendanceDto extends PartialType(BaseAttendanceDto) {
   approvedAt?: string;
 }
 
-export class ListAttendanceDto extends PaginationDto {
+export class ListAttendanceDto extends CombinedPaginationDto {
   @ApiPropertyOptional({ format: 'uuid' })
   @IsOptional()
   @IsUUID()
@@ -94,11 +94,11 @@ export class ListAttendanceDto extends PaginationDto {
 
   @ApiPropertyOptional()
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   startDate?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   endDate?: string;
 }

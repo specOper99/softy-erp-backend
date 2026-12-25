@@ -31,7 +31,7 @@
   "refund_only_confirmed_or_completed": "الاستردادات مسموحة فقط للحجوزات المؤكدة أو المكتملة",
   "refund_exceeds_amount_paid": "مبلغ الاسترداد يتجاوز المبلغ المدفوع",
   "payment_only_confirmed_or_completed": "المدفوعات مسموحة فقط للحجوزات المؤكدة أو المكتملة",
-  "payment_idempotency_conflict": "مفتاح تكرار الدفع هذا مستخدم بالفعل لحجز مختلف",
+  "payment_idempotency_conflict": "تم استخدام مفتاح منع التكرار هذا بالفعل لدفعة أو عملية استرداد أخرى",
   "payment_exceeds_balance_due": "مبلغ الدفع يتجاوز الرصيد المتبقي المستحق",
   "payment_amount_must_be_positive": "يجب أن يكون مبلغ الدفع أكبر من صفر",
   "already_fully_paid": "تم دفع الحجز بالكامل بالفعل",
@@ -40,5 +40,8 @@
   "reject_draft_only": "يمكن فقط رفض حجوزات DRAFT",
   "processing_type_package_mismatch": "واحد أو أكثر من أنواع المعالجة المحددة لا تنتمي إلى الباقة المختارة",
   "listing_not_found": "العرض غير موجود",
-  "staff_conflict": "الفترة الزمنية المختارة بها تعارض في جدول الموظفين. يرجى اختيار وقت آخر."
+  "staff_conflict": "الفترة الزمنية المختارة بها تعارض في جدول الموظفين. يرجى اختيار وقت آخر.",
+  "services_locked_after_confirm": "لا يمكن تغيير الخدمات إلا عندما يكون الحجز مسودة",
+  "delete_requires_cancel": "لا يمكن حذف سوى مسودة لم تُسجَّل عليها أي مدفوعات. ألغِ هذا الحجز بدلاً من ذلك.",
+  "assigned_staff_conflict": "الموظفون المعيّنون لهذا الحجز لديهم حجز آخر أو إجازة في ذلك الوقت"
 }

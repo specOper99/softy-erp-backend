@@ -1,18 +1,33 @@
 import { Injectable } from '@nestjs/common';
-import { endOfDay, endOfMonth, startOfDay, startOfMonth } from 'date-fns';
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { MathUtils } from '../../../common/utils/math.utils';
-import { DailyMetricsRepository } from '../../analytics/infrastructure/daily-metrics.repository';
 import { BookingStatus } from '../../bookings/domain/enums/booking-status.enum';
 import { BookingRepository } from '../../bookings/infrastructure/booking.repository';
-import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
+import { getReportCacheVersion } from '../../finance/application/report-cache-version';
+import {
+  addDays,
+  addMonths,
+  calendarDateInZone,
+  reportCalendarDate,
+  resolveTimeZone,
+  startOfDayInZone,
+} from '../../finance/domain/helpers/calendar-date.util';
+import {
+  LEDGER_BASE_AMOUNT_SQL,
+  LEDGER_SUM_SQL,
+  ledgerTotalsFromSums,
+  type LedgerSumsRaw,
+} from '../../finance/domain/helpers/ledger-totals.util';
 import { TransactionRepository } from '../../finance/infrastructure/transaction.repository';
+import { Attendance, AttendanceStatus } from '../../hr/domain/entities/attendance.entity';
 import { Profile } from '../../hr/domain/entities/profile.entity';
 import { ProfileRepository } from '../../hr/infrastructure/profile.repository';
 import { NotificationRepository } from '../../notifications/infrastructure/notification.repository';
 import { TaskStatus } from '../../tasks/domain/enums/task-status.enum';
 import { TaskRepository } from '../../tasks/infrastructure/task.repository';
+import { TenantsService } from '../../tenants/application/tenants.service';
+import { User } from '../../users/domain/entities/user.entity';
 import {
   BookingTrendDto,
   DashboardKpiDto,
@@ -28,6 +43,23 @@ import { UpdateDashboardPreferencesDto } from '../api/dto/update-preferences.dto
 import { UserDashboardConfig } from '../domain/entities/user-preference.entity';
 import { UserPreferenceRepository } from '../infrastructure/user-preference.repository';
 
+/** `income` limited to one month: the filter goes inside the same shared rule. */
+const MONTHLY_INCOME_SQL = `COALESCE(SUM(CASE
+  WHEN t.transaction_date < :monthStart OR t.transaction_date >= :monthEnd THEN 0
+  WHEN t.type = 'INCOME' THEN ${LEDGER_BASE_AMOUNT_SQL}
+  WHEN t.type = 'REFUND' THEN -${LEDGER_BASE_AMOUNT_SQL}
+  ELSE 0 END), 0)`;
+
+/** Whole tenant days: `startDate`..`endDate` inclusive, and the same range as instants, [start, end). */
+interface DashboardContext {
+  tenantId: string;
+  timeZone: string;
+  startDate: string;
+  endDate: string;
+  start: Date;
+  end: Date;
+}
+
 @Injectable()
 export class DashboardService {
   constructor(
@@ -36,63 +68,69 @@ export class DashboardService {
     private readonly bookingRepository: BookingRepository,
     private readonly profileRepository: ProfileRepository,
     private readonly preferenceRepository: UserPreferenceRepository,
-    private readonly metricsRepository: DailyMetricsRepository,
     private readonly cacheUtils: CacheUtilsService,
     private readonly notificationRepository: NotificationRepository,
+    private readonly tenantsService: TenantsService,
   ) {}
 
   // Cache TTL: 5 minutes for KPIs
   private readonly KPI_CACHE_TTL = 5 * 60 * 1000;
 
-  private getKpiCacheKey(tenantId: string, period: string): string {
-    return `dashboard:kpi:${tenantId}:${period}`;
+  private getKpiCacheKey(tenantId: string, version: string, period: string): string {
+    return `dashboard:kpi:${tenantId}:v${version}:${period}`;
   }
 
-  private getDateRange(query: ReportQueryDto): { start: Date; end: Date } {
-    const end = query.endDate ? new Date(query.endDate) : new Date();
-    let start: Date;
-
+  /** Periods run from the start of the calendar day, month, quarter or year up to today; a week is the last 7 days. */
+  private getPeriodStart(query: ReportQueryDto, endDate: string, timeZone: string): string {
     if (query.period === ReportPeriod.CUSTOM && query.startDate) {
-      start = new Date(query.startDate);
-    } else {
-      start = new Date(end);
-      switch (query.period) {
-        case ReportPeriod.DAY:
-          start.setDate(start.getDate() - 1);
-          break;
-        case ReportPeriod.WEEK:
-          start.setDate(start.getDate() - 7);
-          break;
-        case ReportPeriod.QUARTER:
-          start.setMonth(start.getMonth() - 3);
-          break;
-        case ReportPeriod.YEAR:
-          start.setFullYear(start.getFullYear() - 1);
-          break;
-        case ReportPeriod.CUSTOM:
-        case ReportPeriod.MONTH:
-        case undefined:
-        default:
-          start.setMonth(start.getMonth() - 1);
-          break;
-      }
+      return reportCalendarDate(query.startDate, timeZone);
     }
-
-    return { start: startOfDay(start), end: endOfDay(end) };
+    const monthStart = `${endDate.slice(0, 7)}-01`;
+    switch (query.period) {
+      case ReportPeriod.DAY:
+        return endDate;
+      case ReportPeriod.WEEK:
+        return addDays(endDate, -6);
+      case ReportPeriod.QUARTER:
+        return addMonths(monthStart, -((Number(endDate.slice(5, 7)) - 1) % 3));
+      case ReportPeriod.YEAR:
+        return `${endDate.slice(0, 4)}-01-01`;
+      case ReportPeriod.CUSTOM:
+      case ReportPeriod.MONTH:
+      case undefined:
+      default:
+        return monthStart;
+    }
   }
 
-  private getContext(query: ReportQueryDto): { tenantId: string; start: Date; end: Date } {
+  private async getContext(query: ReportQueryDto): Promise<DashboardContext> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-    const { start, end } = this.getDateRange(query);
-    return { tenantId, start, end };
+    const timeZone = resolveTimeZone((await this.tenantsService.findOne(tenantId)).timezone);
+    const endDate = query.endDate
+      ? reportCalendarDate(query.endDate, timeZone)
+      : calendarDateInZone(new Date(), timeZone);
+    const startDate = this.getPeriodStart(query, endDate, timeZone);
+
+    return {
+      tenantId,
+      timeZone,
+      startDate,
+      endDate,
+      start: startOfDayInZone(startDate, timeZone),
+      end: startOfDayInZone(addDays(endDate, 1), timeZone),
+    };
   }
 
-  async getKpiSummary(query: ReportQueryDto = {}, nocache = false): Promise<DashboardKpiDto> {
-    const { tenantId, start, end } = this.getContext(query);
-    const startDateStr = start.toISOString().split('T')[0];
-    const endDateStr = end.toISOString().split('T')[0];
-    const periodKey = `${startDateStr}_${endDateStr}`;
-    const cacheKey = this.getKpiCacheKey(tenantId, periodKey);
+  /** The first and last day that `query` covers, in the tenant's timezone. */
+  async getReportDates(query: ReportQueryDto): Promise<{ startDate: string; endDate: string }> {
+    const { startDate, endDate } = await this.getContext(query);
+    return { startDate, endDate };
+  }
+
+  async getKpiSummary(query?: ReportQueryDto, nocache = false): Promise<DashboardKpiDto> {
+    const { tenantId, timeZone, startDate, endDate, start, end } = await this.getContext(query ?? {});
+    const version = await getReportCacheVersion(this.cacheUtils, tenantId);
+    const cacheKey = this.getKpiCacheKey(tenantId, version, `${startDate}_${endDate}`);
 
     // Try cache first
     if (!nocache) {
@@ -100,40 +138,43 @@ export class DashboardService {
       if (cached) return cached;
     }
 
-    // Use Read Model (DailyMetrics) for high-level KPIs
-    const [metricsResult, tasksResult, staffResult] = await Promise.all([
-      this.metricsRepository
-        .createQueryBuilder('m')
-        .select('SUM(m.totalRevenue)', 'revenue')
-        .addSelect('SUM(m.bookingsCount)', 'bookings')
-        .andWhere('m.date >= :startDate AND m.date <= :endDate', {
-          startDate: startDateStr,
-          endDate: endDateStr,
-        })
-        .getRawOne<{ revenue: string; bookings: string }>(),
+    // Revenue is money received, from the ledger. The booking figures cover bookings made in the period that were
+    // confirmed, the same ones the package statistics count.
+    const [ledgerResult, bookingsResult, tasksResult, staff] = await Promise.all([
+      this.transactionRepository
+        .createQueryBuilder('t')
+        .select(LEDGER_SUM_SQL.income, 'income')
+        .andWhere('t.transactionDate >= :start AND t.transactionDate < :end', { start, end })
+        .getRawOne<Pick<LedgerSumsRaw, 'income'>>(),
+
+      this.bookingRepository
+        .createQueryBuilder('b')
+        .select('COUNT(b.id)', 'total')
+        .addSelect('AVG(b.totalPrice)', 'averagePrice')
+        .andWhere('b.createdAt >= :start AND b.createdAt < :end', { start, end })
+        .andWhere('b.status IN (:...statuses)', { statuses: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] })
+        .getRawOne<{ total: string; averagePrice: string | null }>(),
 
       this.taskRepository
         .createQueryBuilder('t')
         .select('COUNT(t.id)', 'total')
         .addSelect('SUM(CASE WHEN t.status = :completed THEN 1 ELSE 0 END)', 'completed')
-        .andWhere('t.createdAt BETWEEN :start AND :end', { start, end })
+        .andWhere('t.createdAt >= :start AND t.createdAt < :end', { start, end })
         .setParameter('completed', TaskStatus.COMPLETED)
         .getRawOne<{ total: string; completed: string }>(),
 
-      this.profileRepository.count(),
+      this.countStaff(calendarDateInZone(new Date(), timeZone)),
     ]);
 
-    const totalRevenue = MathUtils.parseFinancialAmount(metricsResult?.revenue, 0);
-    const totalBookings = MathUtils.parseFinancialAmount(metricsResult?.bookings, 0);
     const totalTasks = MathUtils.parseFinancialAmount(tasksResult?.total, 0);
     const completedTasks = MathUtils.parseFinancialAmount(tasksResult?.completed, 0);
 
     const result: DashboardKpiDto = {
-      totalRevenue,
-      totalBookings,
+      totalRevenue: ledgerTotalsFromSums(ledgerResult).income,
+      totalBookings: Number(bookingsResult?.total) || 0,
       taskCompletionRate: totalTasks > 0 ? (completedTasks / totalTasks) * 100 : 0,
-      averageBookingValue: totalBookings > 0 ? totalRevenue / totalBookings : 0,
-      activeStaffCount: staffResult || 0,
+      averageBookingValue: MathUtils.round(Number(bookingsResult?.averagePrice) || 0),
+      activeStaffCount: staff.active,
     };
 
     // Cache the result
@@ -142,17 +183,37 @@ export class DashboardService {
     return result;
   }
 
-  async getBookingTrends(query: ReportQueryDto = {}): Promise<BookingTrendDto[]> {
-    const { tenantId: _tenantId, start, end } = this.getContext(query);
+  /** Active means the account can sign in; on leave means attendance says so for `today`. */
+  private async countStaff(today: string): Promise<{ total: number; active: number; onLeave: number }> {
+    const counts = await this.profileRepository
+      .createQueryBuilder('p')
+      .leftJoin(User, 'u', 'u.id = p.userId AND u.tenantId = p.tenantId')
+      .leftJoin(Attendance, 'a', 'a.userId = p.userId AND a.tenantId = p.tenantId AND a.date = :today', { today })
+      .select('COUNT(p.id)', 'total')
+      .addSelect('SUM(CASE WHEN u.isActive THEN 1 ELSE 0 END)', 'active')
+      .addSelect('SUM(CASE WHEN u.isActive AND a.status IN (:...leave) THEN 1 ELSE 0 END)', 'onLeave')
+      .setParameter('leave', [AttendanceStatus.LEAVE, AttendanceStatus.SICK])
+      .getRawOne<{ total: string; active: string; onLeave: string }>();
+
+    return {
+      total: Number(counts?.total) || 0,
+      active: Number(counts?.active) || 0,
+      onLeave: Number(counts?.onLeave) || 0,
+    };
+  }
+
+  async getBookingTrends(query?: ReportQueryDto): Promise<BookingTrendDto[]> {
+    const { timeZone, start, end } = await this.getContext(query ?? {});
 
     const stats = await this.bookingRepository
       .createQueryBuilder('b')
-      .select("to_char(b.createdAt, 'YYYY-MM-DD')", 'date')
+      .select("to_char(b.createdAt AT TIME ZONE :timeZone, 'YYYY-MM-DD')", 'date')
+      .setParameter('timeZone', timeZone)
       .addSelect('COUNT(b.id)', 'totalBookings')
       .addSelect('SUM(CASE WHEN b.status = :confirmed THEN 1 ELSE 0 END)', 'confirmedBookings')
       .addSelect('SUM(CASE WHEN b.status = :completed THEN 1 ELSE 0 END)', 'completedBookings')
       .addSelect('SUM(CASE WHEN b.status = :cancelled THEN 1 ELSE 0 END)', 'cancelledBookings')
-      .andWhere('b.createdAt BETWEEN :start AND :end', { start, end })
+      .andWhere('b.createdAt >= :start AND b.createdAt < :end', { start, end })
       .setParameter('confirmed', BookingStatus.CONFIRMED)
       .setParameter('completed', BookingStatus.COMPLETED)
       .setParameter('cancelled', BookingStatus.CANCELLED)
@@ -175,60 +236,55 @@ export class DashboardService {
     }));
   }
 
-  async getRevenueStats(query: ReportQueryDto = {}): Promise<RevenueStatsDto> {
-    const { tenantId: _tenantId, start, end } = this.getContext(query);
+  async getRevenueStats(query?: ReportQueryDto): Promise<RevenueStatsDto> {
+    const resolvedQuery = query ?? {};
+    const { start, end } = await this.getContext(resolvedQuery);
 
-    const totals = await this.transactionRepository
+    const sums = await this.transactionRepository
       .createQueryBuilder('t')
-      .select('SUM(CASE WHEN t.type = :income THEN t.amount ELSE 0 END)', 'revenue')
-      .addSelect('SUM(CASE WHEN t.type = :expense THEN t.amount ELSE 0 END)', 'expenses')
-      .addSelect('SUM(CASE WHEN t.type = :payroll THEN t.amount ELSE 0 END)', 'payroll')
-      .andWhere('t.transactionDate BETWEEN :start AND :end', { start, end })
-      .setParameter('income', TransactionType.INCOME)
-      .setParameter('expense', TransactionType.EXPENSE)
-      .setParameter('payroll', TransactionType.PAYROLL)
-      .getRawOne<{ revenue: string; expenses: string; payroll: string }>();
+      .select(LEDGER_SUM_SQL.income, 'income')
+      .addSelect(LEDGER_SUM_SQL.refunds, 'refunds')
+      .addSelect(LEDGER_SUM_SQL.expenses, 'expenses')
+      .addSelect(LEDGER_SUM_SQL.payroll, 'payroll')
+      .andWhere('t.transactionDate >= :start AND t.transactionDate < :end', { start, end })
+      .getRawOne<LedgerSumsRaw>();
 
-    const revenueByMonth = await this.getRevenueSummary(query);
-
-    const totalRevenue = MathUtils.parseFinancialAmount(totals?.revenue, 0);
-    const totalExpenses = MathUtils.parseFinancialAmount(totals?.expenses, 0);
-    const totalPayroll = MathUtils.parseFinancialAmount(totals?.payroll, 0);
+    const revenueByMonth = await this.getRevenueSummary(resolvedQuery);
+    const totals = ledgerTotalsFromSums(sums);
 
     return {
-      totalRevenue,
-      totalExpenses,
-      totalPayroll,
-      netProfit: totalRevenue - totalExpenses - totalPayroll,
+      totalRevenue: totals.income,
+      totalRefunds: totals.refunds,
+      totalExpenses: totals.expenses,
+      totalPayroll: totals.payroll,
+      netProfit: totals.net,
       revenueByMonth,
     };
   }
 
-  async getRevenueSummary(query: ReportQueryDto = {}): Promise<RevenueSummaryDto[]> {
-    const { tenantId: _tenantId, start, end } = this.getContext(query);
+  async getRevenueSummary(query?: ReportQueryDto): Promise<RevenueSummaryDto[]> {
+    const { timeZone, start, end } = await this.getContext(query ?? {});
 
     const stats = await this.transactionRepository
       .createQueryBuilder('t')
-      .select("to_char(t.transactionDate, 'YYYY-MM')", 'month')
-      .addSelect('SUM(CASE WHEN t.type = :income THEN t.amount ELSE 0 END)', 'revenue')
-      .addSelect('SUM(CASE WHEN t.type = :payroll THEN t.amount ELSE 0 END)', 'payouts')
-      .andWhere('t.transactionDate BETWEEN :start AND :end', { start, end })
-      .setParameter('income', TransactionType.INCOME)
-      .setParameter('payroll', TransactionType.PAYROLL)
+      .select("to_char(t.transactionDate AT TIME ZONE :timeZone, 'YYYY-MM')", 'month')
+      .addSelect(LEDGER_SUM_SQL.income, 'income')
+      .addSelect(LEDGER_SUM_SQL.payroll, 'payroll')
+      .setParameter('timeZone', timeZone)
+      .andWhere('t.transactionDate >= :start AND t.transactionDate < :end', { start, end })
       .groupBy('month')
       .orderBy('month', 'ASC')
-      .getRawMany<{ month: string; revenue: string; payouts: string }>();
+      .getRawMany<Pick<LedgerSumsRaw, 'income' | 'payroll'> & { month: string }>();
 
-    return stats.map((s) => ({
-      month: s.month,
-      revenue: Number(s.revenue) || 0,
-      payouts: Number(s.payouts) || 0,
-      net: (Number(s.revenue) || 0) - (Number(s.payouts) || 0),
-    }));
+    // Revenue against payouts only: this summary has never included other expenses.
+    return stats.map((row) => {
+      const { income, payroll, net } = ledgerTotalsFromSums(row);
+      return { month: row.month, revenue: income, payouts: payroll, net };
+    });
   }
 
-  async getStaffPerformance(query: ReportQueryDto = {}): Promise<StaffPerformanceDto[]> {
-    const { tenantId: _tenantId, start, end } = this.getContext(query);
+  async getStaffPerformance(query?: ReportQueryDto): Promise<StaffPerformanceDto[]> {
+    const { start, end } = await this.getContext(query ?? {});
 
     const stats = await this.taskRepository
       .createQueryBuilder('task')
@@ -238,7 +294,9 @@ export class DashboardService {
       .addSelect('SUM(task.commission_snapshot)', 'totalCommission')
       .leftJoin(Profile, 'profile', 'profile.user_id = user.id')
       .andWhere('task.status = :status', { status: TaskStatus.COMPLETED })
-      .andWhere('task.updatedAt BETWEEN :start AND :end', { start, end })
+      // Older tasks have no completion time.
+      .andWhere('COALESCE(task.completedAt, task.updatedAt) >= :start', { start })
+      .andWhere('COALESCE(task.completedAt, task.updatedAt) < :end', { end })
       .groupBy('profile.first_name')
       .addGroupBy('profile.last_name')
       .orderBy('SUM(task.commission_snapshot)', 'DESC')
@@ -256,8 +314,8 @@ export class DashboardService {
     }));
   }
 
-  async getPackageStats(query: ReportQueryDto = {}): Promise<PackageStatsDto[]> {
-    const { tenantId: _tenantId, start, end } = this.getContext(query);
+  async getPackageStats(query?: ReportQueryDto): Promise<PackageStatsDto[]> {
+    const { start, end } = await this.getContext(query ?? {});
 
     const stats = await this.bookingRepository
       .createQueryBuilder('b')
@@ -265,7 +323,8 @@ export class DashboardService {
       .select('pkg.name', 'packageName')
       .addSelect('COUNT(b.id)', 'bookingCount')
       .addSelect('SUM(b.totalPrice)', 'totalRevenue')
-      .andWhere('b.createdAt BETWEEN :start AND :end', { start, end })
+      .andWhere('b.createdAt >= :start AND b.createdAt < :end', { start, end })
+      .andWhere('b.status IN (:...statuses)', { statuses: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] })
       .groupBy('pkg.name')
       .orderBy('COUNT(b.id)', 'DESC')
       .take(50)
@@ -297,13 +356,13 @@ export class DashboardService {
       where: { userId },
     });
 
-    if (!prefs) {
+    if (prefs) {
+      prefs.dashboardConfig = { widgets: dto.widgets };
+    } else {
       prefs = this.preferenceRepository.create({
         userId,
         dashboardConfig: { widgets: dto.widgets },
       });
-    } else {
-      prefs.dashboardConfig = { widgets: dto.widgets };
     }
 
     const saved = await this.preferenceRepository.save(prefs);
@@ -312,18 +371,16 @@ export class DashboardService {
 
   async getStudioKpis(): Promise<StudioKpisDto> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-    const cacheKey = `studio:kpis:${tenantId}`;
+    const version = await getReportCacheVersion(this.cacheUtils, tenantId);
+    const cacheKey = `studio:kpis:${tenantId}:v${version}`;
 
     // Try cache first (5 min TTL)
     const cached = await this.cacheUtils.get<StudioKpisDto>(cacheKey);
     if (cached) return cached;
 
-    const now = new Date();
-    const today = startOfDay(now);
-    const endOfToday = endOfDay(now);
-
-    const firstDayOfMonth = startOfMonth(now);
-    const lastDayOfMonth = endOfMonth(now);
+    const { timeZone, endDate: todayDate, end: endOfToday } = await this.getContext({});
+    const today = startOfDayInZone(todayDate, timeZone);
+    const monthStartDate = `${todayDate.slice(0, 7)}-01`;
 
     // Parallel execution of all queries
     const [bookingsData, tasksData, staffData, revenueData, notificationsData] = await Promise.all([
@@ -334,9 +391,10 @@ export class DashboardService {
         .addSelect('SUM(CASE WHEN b.status = :draft THEN 1 ELSE 0 END)', 'pending')
         .addSelect('SUM(CASE WHEN b.status = :confirmed THEN 1 ELSE 0 END)', 'confirmed')
         .addSelect(
-          'SUM(CASE WHEN b.event_date >= :today AND b.event_date <= :endOfDay THEN 1 ELSE 0 END)',
+          'SUM(CASE WHEN b.event_date >= :today AND b.event_date < :endOfDay AND b.status != :cancelled THEN 1 ELSE 0 END)',
           'todayBookings',
         )
+        .setParameter('cancelled', BookingStatus.CANCELLED)
         .setParameter('draft', BookingStatus.DRAFT)
         .setParameter('confirmed', BookingStatus.CONFIRMED)
         .setParameter('today', today)
@@ -349,7 +407,10 @@ export class DashboardService {
         .select('COUNT(t.id)', 'total')
         .addSelect('SUM(CASE WHEN t.status = :pending THEN 1 ELSE 0 END)', 'pending')
         .addSelect('SUM(CASE WHEN t.status = :inProgress THEN 1 ELSE 0 END)', 'inProgress')
-        .addSelect('SUM(CASE WHEN t.dueDate >= :today AND t.dueDate <= :endOfDay THEN 1 ELSE 0 END)', 'todayTasks')
+        .addSelect(
+          'SUM(CASE WHEN t.dueDate >= :today AND t.dueDate < :endOfDay AND t.status IN (:pending, :inProgress) THEN 1 ELSE 0 END)',
+          'todayTasks',
+        )
         .setParameter('pending', TaskStatus.PENDING)
         .setParameter('inProgress', TaskStatus.IN_PROGRESS)
         .setParameter('today', today)
@@ -357,19 +418,15 @@ export class DashboardService {
         .getRawOne<{ total: string; pending: string; inProgress: string; todayTasks: string }>(),
 
       // Staff data
-      this.profileRepository.createQueryBuilder('p').select('COUNT(p.id)', 'total').getRawOne<{ total: string }>(),
+      this.countStaff(todayDate),
 
       // Revenue data
       this.transactionRepository
         .createQueryBuilder('t')
-        .select('SUM(CASE WHEN t.type = :income THEN t.amount ELSE 0 END)', 'total')
-        .addSelect(
-          'SUM(CASE WHEN t.type = :income AND t.transactionDate >= :monthStart AND t.transactionDate <= :monthEnd THEN t.amount ELSE 0 END)',
-          'monthly',
-        )
-        .setParameter('income', TransactionType.INCOME)
-        .setParameter('monthStart', firstDayOfMonth)
-        .setParameter('monthEnd', lastDayOfMonth)
+        .select(LEDGER_SUM_SQL.income, 'total')
+        .addSelect(MONTHLY_INCOME_SQL, 'monthly')
+        .setParameter('monthStart', startOfDayInZone(monthStartDate, timeZone))
+        .setParameter('monthEnd', startOfDayInZone(addMonths(monthStartDate, 1), timeZone))
         .getRawOne<{ total: string; monthly: string }>(),
 
       // Notifications data (unread count)
@@ -390,9 +447,9 @@ export class DashboardService {
       todayTasks: Number(tasksData?.todayTasks) || 0,
 
       // Staff
-      totalStaff: Number(staffData?.total) || 0,
-      activeStaff: 0,
-      onLeaveStaff: 0,
+      totalStaff: staffData.total,
+      activeStaff: staffData.active,
+      onLeaveStaff: staffData.onLeave,
 
       // Revenue
       totalRevenue: MathUtils.parseFinancialAmount(revenueData?.total, 0),

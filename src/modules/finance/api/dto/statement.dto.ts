@@ -40,7 +40,9 @@ export interface StatementLineDto {
 }
 
 export interface StatementTotalsDto {
+  /** After refunds. */
   income: number;
+  refunds: number;
   expense: number;
   payroll: number;
   net: number;
@@ -62,6 +64,7 @@ export class StatementResponseDto {
   @ApiProperty({
     example: {
       income: 1000,
+      refunds: 0,
       expense: 300,
       payroll: 200,
       net: 500,

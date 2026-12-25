@@ -1,8 +1,8 @@
 import { ConfigService } from '@nestjs/config';
-import { HealthCheckError } from '@nestjs/terminus';
+import { HealthIndicatorService } from '@nestjs/terminus';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
-import * as net from 'net';
+import * as net from 'node:net';
 import { SmtpHealthIndicator } from './smtp-health.indicator';
 
 jest.mock('net');
@@ -27,6 +27,7 @@ describe('SmtpHealthIndicator', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SmtpHealthIndicator,
+        HealthIndicatorService,
         {
           provide: ConfigService,
           useValue: {
@@ -65,7 +66,7 @@ describe('SmtpHealthIndicator', () => {
       });
     });
 
-    it('should throw HealthCheckError if SMTP connection fails', async () => {
+    it('should return down status if SMTP connection fails', async () => {
       const mockSocket: MockSocket = {
         setTimeout: jest.fn(),
         connect: jest.fn(),
@@ -79,10 +80,13 @@ describe('SmtpHealthIndicator', () => {
       });
       (net.Socket as unknown as jest.Mock).mockReturnValue(mockSocket);
 
-      await expect(indicator.isHealthy('smtp')).rejects.toThrow(HealthCheckError);
+      const result = await indicator.isHealthy('smtp');
+      expect(result).toEqual({
+        smtp: { status: 'down', message: 'Connection refused' },
+      });
     });
 
-    it('should throw HealthCheckError if SMTP connection timeouts', async () => {
+    it('should return down status if SMTP connection timeouts', async () => {
       const mockSocket: MockSocket = {
         setTimeout: jest.fn(),
         connect: jest.fn(),
@@ -96,7 +100,10 @@ describe('SmtpHealthIndicator', () => {
       });
       (net.Socket as unknown as jest.Mock).mockReturnValue(mockSocket);
 
-      await expect(indicator.isHealthy('smtp')).rejects.toThrow(HealthCheckError);
+      const result = await indicator.isHealthy('smtp');
+      expect(result).toEqual({
+        smtp: { status: 'down', message: 'Connection timeout' },
+      });
     });
   });
 
@@ -105,6 +112,7 @@ describe('SmtpHealthIndicator', () => {
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           SmtpHealthIndicator,
+          HealthIndicatorService,
           {
             provide: ConfigService,
             useValue: {

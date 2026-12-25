@@ -1,9 +1,11 @@
+import { CacheModule } from '@nestjs/cache-manager';
 import { ConflictException } from '@nestjs/common';
 import type { CallHandler, ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
-import { of, throwError, lastValueFrom } from 'rxjs';
+import { delay, lastValueFrom, of, throwError } from 'rxjs';
+import { MemoryCacheStore } from '../cache/cache-store';
 import { CacheUtilsService } from '../cache/cache-utils.service';
 import { TenantContextService } from '../services/tenant-context.service';
 import { IDEMPOTENCY_HEADER, IdempotencyInterceptor } from './idempotency.interceptor';
@@ -11,7 +13,7 @@ import { IDEMPOTENCY_HEADER, IdempotencyInterceptor } from './idempotency.interc
 describe('IdempotencyInterceptor', () => {
   let interceptor: IdempotencyInterceptor;
   let reflector: { get: jest.Mock };
-  let cacheUtils: { get: jest.Mock; set: jest.Mock; del: jest.Mock };
+  let cacheUtils: { get: jest.Mock; set: jest.Mock; del: jest.Mock; increment: jest.Mock };
 
   const idempotencyKey = 'a-valid-key-123456';
 
@@ -32,6 +34,7 @@ describe('IdempotencyInterceptor', () => {
       get: jest.fn().mockResolvedValue(null),
       set: jest.fn().mockResolvedValue(undefined),
       del: jest.fn().mockResolvedValue(undefined),
+      increment: jest.fn().mockResolvedValue(1),
     };
 
     jest.spyOn(TenantContextService, 'getTenantIdOrThrow').mockReturnValue('tenant-1');
@@ -82,8 +85,8 @@ describe('IdempotencyInterceptor', () => {
     await expect(lastValueFrom(result)).resolves.toEqual({ id: 'new-1' });
     expect(cacheUtils.set).toHaveBeenCalledWith(
       `idempotency:tenant-1:${idempotencyKey}`,
-      expect.objectContaining({ processing: true }),
-      60000,
+      expect.objectContaining({ body: { id: 'new-1' } }),
+      60_000,
     );
   });
 
@@ -101,7 +104,7 @@ describe('IdempotencyInterceptor', () => {
     await expect(interceptor.intercept(context, handler)).rejects.toBeInstanceOf(ConflictException);
   });
 
-  it('clears processing marker when handler fails', async () => {
+  it('clears the claim when handler fails', async () => {
     reflector.get.mockReturnValue({ ttl: 60_000 });
     const handler: CallHandler = {
       handle: () => throwError(() => new Error('boom')),
@@ -109,6 +112,39 @@ describe('IdempotencyInterceptor', () => {
 
     const result = await interceptor.intercept(mockExecutionContext, handler);
     await expect(lastValueFrom(result)).rejects.toThrow('boom');
-    expect(cacheUtils.del).toHaveBeenCalledWith(`idempotency:tenant-1:${idempotencyKey}`);
+    expect(cacheUtils.del).toHaveBeenCalledWith(`idempotency:tenant-1:${idempotencyKey}:claim`);
+  });
+
+  describe('with a real store', () => {
+    const run = async (handle: CallHandler['handle']) =>
+      lastValueFrom(await interceptor.intercept(mockExecutionContext, { handle }));
+
+    beforeEach(async () => {
+      const module = await Test.createTestingModule({
+        imports: [CacheModule.register({ stores: [new MemoryCacheStore()] })],
+        providers: [CacheUtilsService],
+      }).compile();
+      interceptor = new IdempotencyInterceptor(reflector as unknown as Reflector, module.get(CacheUtilsService));
+      reflector.get.mockReturnValue({ ttl: 60_000 });
+    });
+
+    it('lets one of several simultaneous requests through and answers the others 409', async () => {
+      const handle = jest.fn(() => of({ id: 'tx-1' }).pipe(delay(20)));
+
+      const results = await Promise.allSettled([run(handle), run(handle), run(handle)]);
+
+      expect(handle).toHaveBeenCalledTimes(1);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      for (const result of results.filter((entry) => entry.status === 'rejected')) {
+        expect(result.reason).toMatchObject({ status: 409, message: 'operations.request_processing' });
+      }
+      await expect(run(handle)).resolves.toEqual({ id: 'tx-1' });
+      expect(handle).toHaveBeenCalledTimes(1);
+    });
+
+    it('frees the key after a failure', async () => {
+      await expect(run(() => throwError(() => new Error('boom')))).rejects.toThrow('boom');
+      await expect(run(() => of({ id: 'tx-2' }))).resolves.toEqual({ id: 'tx-2' });
+    });
   });
 });

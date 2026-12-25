@@ -42,7 +42,7 @@ export function initTracing(): void {
 
   // Configurable trace sampling rate (default: 10% in prod, 100% in dev)
   const defaultSampleRate = process.env.NODE_ENV === 'production' ? 0.1 : 1.0;
-  const sampleRate = parseFloat(process.env.OTEL_TRACES_SAMPLER_ARG || String(defaultSampleRate));
+  const sampleRate = Number.parseFloat(process.env.OTEL_TRACES_SAMPLER_ARG || String(defaultSampleRate));
   TracingLogger.log(`Trace sampling rate: ${sampleRate * 100}%`);
 
   const traceExporter = new OTLPTraceExporter({

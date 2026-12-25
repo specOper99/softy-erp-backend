@@ -8,13 +8,14 @@ import { ServicePackage } from '../../src/modules/catalog/domain/entities/servic
 import { EmployeeWallet } from '../../src/modules/finance/domain/entities/employee-wallet.entity';
 import { ProcessingTypeEligibility } from '../../src/modules/hr/domain/entities/processing-type-eligibility.entity';
 import { Profile } from '../../src/modules/hr/domain/entities/profile.entity';
-import { PlatformUser } from '../../src/modules/platform/entities/platform-user.entity';
-import { PlatformRole } from '../../src/modules/platform/enums/platform-role.enum';
-import { Tenant } from '../../src/modules/tenants/entities/tenant.entity';
+import { PlatformUser } from '../../src/modules/platform/domain/entities/platform-user.entity';
+import { PlatformRole } from '../../src/modules/platform/domain/enums/platform-role.enum';
+import { Tenant } from '../../src/modules/tenants/domain/entities/tenant.entity';
 import { User } from '../../src/modules/users/domain/entities/user.entity';
 import { Role } from '../../src/modules/users/domain/enums/role.enum';
 
-import { SubscriptionPlan } from '../../src/modules/tenants/enums/subscription-plan.enum';
+import { SubscriptionPlan } from '../../src/modules/tenants/domain/enums/subscription-plan.enum';
+import { TEST_SECRETS } from '../secrets';
 
 export async function seedTestDatabase(dataSource: DataSource) {
   const tenantRepo = dataSource.getRepository(Tenant);
@@ -107,7 +108,7 @@ export async function seedTestDatabase(dataSource: DataSource) {
 
   // 2. Create/Update Admin
   const adminEmail = `admin-${suffix}@erp.soft-y.org`;
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
   const adminPasswordHash = await bcrypt.hash(adminPassword, 10);
 
   let admin = await userRepo.findOne({ where: { email: adminEmail } });
@@ -152,7 +153,7 @@ export async function seedTestDatabase(dataSource: DataSource) {
 
   // 3. Create/Update Staff
   const staffEmail = `staff-${suffix}@erp.soft-y.org`;
-  const staffPassword = process.env.SEED_STAFF_PASSWORD || 'softYERP123!';
+  const staffPassword = process.env.SEED_STAFF_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
   const staffPasswordHash = await bcrypt.hash(staffPassword, 10);
 
   let staff = await userRepo.findOne({ where: { email: staffEmail } });

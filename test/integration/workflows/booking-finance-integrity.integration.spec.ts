@@ -10,12 +10,16 @@ import { Client } from '../../../src/modules/clients/domain/entities/client.enti
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { BookingPriceChangedEvent } from '../../../src/modules/bookings/domain/events/booking-price-changed.event';
 import { BookingRepository } from '../../../src/modules/bookings/infrastructure/booking.repository';
+import { BookingFinanceEffectsService } from '../../../src/modules/bookings/application/booking-finance-effects.service';
 import { BookingStateMachineService } from '../../../src/modules/bookings/application/booking-state-machine.service';
+import { BookingTaskSpawnService } from '../../../src/modules/bookings/application/booking-task-spawn.service';
 import { BookingWorkflowService } from '../../../src/modules/bookings/application/booking-workflow.service';
+import { BookingsPaymentsService } from '../../../src/modules/bookings/application/bookings-payments.service';
 import { BookingsService } from '../../../src/modules/bookings/application/bookings.service';
 import type { StaffConflictService } from '../../../src/modules/bookings/application/staff-conflict.service';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
-import { ProcessingType } from '../../../src/modules/catalog/domain/entities/task-type.entity';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
+import type { FinancePostingPort } from '../../../src/modules/finance/application/ports/finance-posting.port';
 import { Transaction } from '../../../src/modules/finance/domain/entities/transaction.entity';
 import { PaymentStatus } from '../../../src/modules/finance/domain/enums/payment-status.enum';
 import { TransactionType } from '../../../src/modules/finance/domain/enums/transaction-type.enum';
@@ -24,8 +28,11 @@ import { BookingPriceChangedHandler } from '../../../src/modules/finance/infrast
 import { FinanceService } from '../../../src/modules/finance/application/finance.service';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
 import { TaskStatus } from '../../../src/modules/tasks/domain/enums/task-status.enum';
-import { Tenant } from '../../../src/modules/tenants/entities/tenant.entity';
+import { Tenant } from '../../../src/modules/tenants/domain/entities/tenant.entity';
 import { createMockMetricsFactory } from '../../helpers/mock-factories';
+import type { User } from '../../../src/modules/users/domain/entities/user.entity';
+import { Role } from '../../../src/modules/users/domain/enums/role.enum';
+import { createFinanceHarness } from '../../utils/finance-harness';
 import { createTestDataSource } from '../../utils/create-test-datasource';
 
 type EventBusSpy = {
@@ -62,6 +69,17 @@ describe('Booking -> Finance Integrity Integration', () => {
     };
   };
 
+  /** The real posting service, or one whose posting step fails. */
+  const createFinancePostingPort = (shouldFail = false): FinancePostingPort => {
+    const { financeService } = createFinanceHarness(dataSource);
+    if (shouldFail) {
+      jest
+        .spyOn(financeService, 'createTransactionWithManager')
+        .mockRejectedValue(new Error('Simulated finance dependency failure'));
+    }
+    return financeService;
+  };
+
   const createFinanceService = (eventBus: EventBus, shouldFail = false): FinanceService => {
     const findOne = jest.fn(async (id: string) => {
       if (shouldFail) {
@@ -91,10 +109,14 @@ describe('Booking -> Finance Integrity Integration', () => {
         invalidateReportCaches: jest.fn().mockResolvedValue(undefined),
       } as never,
       eventBus,
+      null,
     );
   };
 
-  const createBookingWorkflowService = (financeService: FinanceService, eventBus: EventBus): BookingWorkflowService => {
+  const createBookingWorkflowService = (
+    financePostingPort: FinancePostingPort,
+    eventBus: EventBus,
+  ): BookingWorkflowService => {
     const auditPublisher = {
       log: jest.fn().mockResolvedValue(undefined),
     } as unknown as AuditPublisher;
@@ -114,23 +136,21 @@ describe('Booking -> Finance Integrity Integration', () => {
     } as unknown as StaffConflictService;
 
     return new BookingWorkflowService(
-      financeService,
+      financePostingPort,
+      new BookingFinanceEffectsService(financePostingPort),
+      new BookingTaskSpawnService(configService),
       auditPublisher,
       dataSource,
-      configService,
       eventBus,
       new BookingStateMachineService(),
       staffConflictService,
-      {
-        createInvoice: jest.fn().mockResolvedValue(undefined),
-      } as never,
       {
         delAvailability: jest.fn().mockResolvedValue(undefined),
       } as never,
     );
   };
 
-  const createBookingsService = (_eventBus: EventBus): BookingsService => {
+  const createBookingsService = (auditLog: jest.Mock = jest.fn()): BookingsService => {
     const staffConflictService = {
       checkPackageStaffAvailability: jest.fn().mockResolvedValue({
         ok: true,
@@ -146,16 +166,13 @@ describe('Booking -> Finance Integrity Integration', () => {
       {} as never,
       dataSource,
       {
-        save: jest.fn().mockResolvedValue(undefined),
-      } as never,
-      {
         delAvailability: jest.fn().mockResolvedValue(undefined),
       } as never,
       staffConflictService,
       {} as never,
       createMockMetricsFactory() as never,
       {} as never,
-      {} as never,
+      { log: auditLog } as never,
       {} as never,
     );
   };
@@ -244,7 +261,7 @@ describe('Booking -> Finance Integrity Integration', () => {
   });
 
   afterAll(async () => {
-    if (dataSource && dataSource.isInitialized) {
+    if (dataSource?.isInitialized) {
       await dataSource.destroy();
     }
   });
@@ -260,8 +277,8 @@ describe('Booking -> Finance Integrity Integration', () => {
     const { booking, taskCount } = await createBookingFixture(tenantId);
 
     const eventBusSpy = createEventBusSpy();
-    const financeService = createFinanceService(eventBusSpy.eventBus);
-    const workflowService = createBookingWorkflowService(financeService, eventBusSpy.eventBus);
+    const financePostingPort = createFinancePostingPort();
+    const workflowService = createBookingWorkflowService(financePostingPort, eventBusSpy.eventBus);
 
     const result = await TenantContextService.run(tenantId, () => workflowService.confirmBooking(booking.id));
 
@@ -289,8 +306,8 @@ describe('Booking -> Finance Integrity Integration', () => {
     const { booking } = await createBookingFixture(tenantId);
 
     const eventBusSpy = createEventBusSpy();
-    const financeService = createFinanceService(eventBusSpy.eventBus, true);
-    const workflowService = createBookingWorkflowService(financeService, eventBusSpy.eventBus);
+    const financePostingPort = createFinancePostingPort(true);
+    const workflowService = createBookingWorkflowService(financePostingPort, eventBusSpy.eventBus);
 
     await expect(TenantContextService.run(tenantId, () => workflowService.confirmBooking(booking.id))).rejects.toThrow(
       'Simulated finance dependency failure',
@@ -380,7 +397,8 @@ describe('Booking -> Finance Integrity Integration', () => {
     const { booking } = await createBookingFixture(tenantId);
 
     const eventBusSpy = createEventBusSpy();
-    const bookingsService = createBookingsService(eventBusSpy.eventBus);
+    const auditLog = jest.fn();
+    const bookingsService = createBookingsService(auditLog);
 
     await TenantContextService.run(tenantId, () =>
       bookingsService.update(
@@ -390,6 +408,14 @@ describe('Booking -> Finance Integrity Integration', () => {
         } satisfies UpdateBookingDto,
         {} as never,
       ),
+    );
+
+    expect(auditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'UPDATE',
+        entityId: booking.id,
+        newValues: expect.objectContaining({ changedFields: ['notes'] }),
+      }),
     );
 
     const failingFinanceService = createFinanceService(eventBusSpy.eventBus, true);
@@ -430,23 +456,24 @@ describe('Booking -> Finance Integrity Integration', () => {
     expect(adjustmentTransactions).toHaveLength(0);
   });
 
-  it('rejects adding a transaction that exceeds total price (overpayment edge case)', async () => {
+  it('rejects payment amounts that exceed remaining booking balance', async () => {
     const tenantId = randomUUID();
     const { booking } = await createBookingFixture(tenantId);
+    await bookingRepository.update({ id: booking.id }, { status: BookingStatus.CONFIRMED });
+    const payments = new BookingsPaymentsService(createBookingsService(), createFinancePostingPort(), dataSource);
+    const pay = (amount: number) =>
+      TenantContextService.run(tenantId, () =>
+        payments.recordPayment(booking.id, { amount }, { id: randomUUID(), role: Role.ADMIN, tenantId } as User),
+      );
 
-    // Simulate overpayment scenario logic
-    const eventBusSpy = createEventBusSpy();
-    const financeService = createFinanceService(eventBusSpy.eventBus);
+    await pay(1000);
+    await expect(pay(100.01)).rejects.toThrow('booking.payment_exceeds_balance_due');
+    expect(await transactionRepository.countBy({ bookingId: booking.id })).toBe(1);
 
-    // For the sake of the testing strategy, we assert that the service level
-    // would reject an overpayment. We mock the service here to throw an Error
-    // which our TypeOrmExceptionFilter or validation pipes would catch in E2E.
-    jest
-      .spyOn(financeService as any, 'processPayment')
-      .mockRejectedValue(new Error('Payment amount exceeds remaining balance'));
-
-    await expect((financeService as any).processPayment(booking.id, 999999)).rejects.toThrow(
-      'Payment amount exceeds remaining balance',
-    );
+    await pay(100);
+    expect(await bookingRepository.findOneByOrFail({ id: booking.id })).toMatchObject({
+      amountPaid: 1100,
+      paymentStatus: PaymentStatus.FULLY_PAID,
+    });
   });
 });

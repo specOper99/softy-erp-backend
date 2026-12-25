@@ -1,5 +1,5 @@
 name: Performance Load Test
-on: 
+on:
   workflow_dispatch:
     inputs:
       base_url:
@@ -10,6 +10,10 @@ on:
     - cron: '0 2 * * *' # Nightly at 2 AM
   pull_request:
     types: [opened, reopened, synchronize, labeled]
+
+# Nightly / dispatch requires GitHub secret LOAD_TEST_BASE_URL (exported as BASE_URL).
+# Without it, the job records a no-op in the step summary (WP-7.3).
+# Docs: docs/performance/baselines/README.md
 
 jobs:
   load-test:
@@ -31,20 +35,46 @@ jobs:
       - name: Skip load tests (no BASE_URL configured)
         if: env.BASE_URL == ''
         run: |
-          echo "BASE_URL not set; skipping load tests." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Load test skipped"
+            echo ""
+            echo "BASE_URL / secret LOAD_TEST_BASE_URL not set — nightly is a no-op."
+            echo "Set repository secret LOAD_TEST_BASE_URL (staging API root) to enable."
+            echo "See docs/performance/baselines/README.md (WP-7.3)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup k6
         if: env.BASE_URL != ''
         uses: grafana/setup-k6-action@v1
-      
+
       - name: Run Auth Load Test
         if: env.BASE_URL != ''
-        run: k6 run scripts/load-testing/scenarios/auth-flow.js
+        run: |
+          mkdir -p /tmp/k6-out
+          k6 run --summary-export=/tmp/k6-out/auth-summary.json scripts/load-testing/scenarios/auth-flow.js
         env:
           BASE_URL: ${{ env.BASE_URL }}
-          
+
       - name: Run Booking Load Test
-        if: env.BASE_URL != '' && (success() || failure()) # Run even if auth fails, to gather more data
-        run: k6 run scripts/load-testing/scenarios/booking-flow.js
+        if: env.BASE_URL != '' && (success() || failure())
+        run: k6 run --summary-export=/tmp/k6-out/booking-summary.json scripts/load-testing/scenarios/booking-flow.js
         env:
           BASE_URL: ${{ env.BASE_URL }}
+
+      - name: Publish baseline sample hints
+        if: env.BASE_URL != '' && (success() || failure())
+        run: |
+          {
+            echo "### k6 summary exports"
+            echo "Use: node scripts/monitoring/publish-k6-baseline.mjs --summary=/tmp/k6-out/<file>.json --route=..."
+            echo "Merge into docs/performance/baselines/api-p95.json (see api-p95.example.json)."
+            ls -la /tmp/k6-out || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload k6 summaries
+        if: env.BASE_URL != '' && (success() || failure())
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-summaries
+          path: /tmp/k6-out
+          if-no-files-found: ignore

@@ -15,6 +15,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { IsIanaTimeZone } from '../../../../common/decorators/is-iana-time-zone.decorator';
 
 export enum DayOfWeek {
   MONDAY = 'MONDAY',
@@ -141,7 +142,7 @@ export class UpdateStudioSettingsDto {
 
   @ApiPropertyOptional({ description: 'Studio timezone (IANA format)', example: 'America/New_York' })
   @IsOptional()
-  @IsString()
+  @IsIanaTimeZone()
   timezone?: string;
 
   @ApiPropertyOptional({ type: [WorkingHoursDto] })

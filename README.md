@@ -18,6 +18,8 @@ cp .env.example .env
 npm run start:dev
 ```
 
+After changing a dependency, also run `bash scripts/update-lock.sh`. CI and Docker install from this repository alone, and npm run inside the shared workspace folder updates only the parent's lockfile.
+
 ## 🔗 Service URLs
 
 | Service                | URL                                       | Description                                                    |

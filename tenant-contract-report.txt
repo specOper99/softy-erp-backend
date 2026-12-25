@@ -1,7 +1,7 @@
 Tenant Contract Report
-Generated: 2026-07-19T10:50:18.852Z
-Scanned files: 637
-Tenant-owned entities detected: 31
+Generated: 2026-12-25T11:28:45.037Z
+Scanned files: 756
+Tenant-owned entities detected: 34
 Violations (fail): 0
 Warnings (no fail): 0
 
@@ -29,6 +29,8 @@ Allowlist (explicit and conservative):
 - pathPrefix:src/modules/platform/ -> Platform module operates cross-tenant with explicit target tenant controls.
 - pathPrefix:src/modules/tenants/ -> Tenant lifecycle management is global and cannot be tenant-scoped by repository base.
 - pathExact:src/common/services/outbox-relay.service.ts -> Outbox relay is a global publisher loop and intentionally uses raw outbox repository access.
+- pathExact:src/common/services/soft-delete-retention.service.ts -> Retention sweeper is cross-tenant by design (hard-purge past retention window); cannot use TenantAwareRepository.
+- path:src/common/services/soft-delete-retention.service.ts -> System soft-delete retention sweeper is intentionally cross-tenant: it hard-purges expired soft-deleted Client/Profile/Booking rows after RETENTION_DAYS. Uses TypeORM repositories with withDeleted; not request-scoped ALS tenant work.
 - skipTenantMethod:src/modules/auth/api/auth.controller.ts#register -> Auth bootstrap and recovery endpoints must run before tenant context is established.
 - skipTenantMethod:src/modules/auth/api/auth.controller.ts#login -> Auth bootstrap and recovery endpoints must run before tenant context is established.
 - skipTenantMethod:src/modules/auth/api/auth.controller.ts#refreshTokens -> Auth bootstrap and recovery endpoints must run before tenant context is established.

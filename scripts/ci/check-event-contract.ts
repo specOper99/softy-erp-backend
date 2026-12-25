@@ -31,7 +31,8 @@ function toPosixPath(filePath: string): string {
 }
 
 function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Character-class escape for regex metacharacters — String.raw unsafe inside [].
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // NOSONAR S7780
 }
 
 function getSectionLines(content: string, sectionHeading: string): string[] {
@@ -64,6 +65,44 @@ function extractBacktickedValues(line: string): string[] {
   return values;
 }
 
+function isSrcTsPath(value: string): boolean {
+  return /^src\/.*\.ts$/.test(value);
+}
+
+function resolveListMode(trimmed: string): 'publishers' | 'consumers' | null {
+  if (trimmed.startsWith('- Published by:')) {
+    return 'publishers';
+  }
+  if (trimmed.startsWith('- Consumed by:')) {
+    return 'consumers';
+  }
+  return null;
+}
+
+function appendEventPaths(current: CanonicalEvent, mode: 'publishers' | 'consumers', trimmed: string): void {
+  for (const value of extractBacktickedValues(trimmed)) {
+    if (!isSrcTsPath(value)) {
+      continue;
+    }
+    if (mode === 'publishers') {
+      current.publishers.push(value);
+    } else {
+      current.consumers.push(value);
+    }
+  }
+}
+
+function beginCanonicalEvent(
+  events: CanonicalEvent[],
+  current: CanonicalEvent | null,
+  eventName: string,
+): CanonicalEvent {
+  if (current) {
+    events.push(current);
+  }
+  return { name: eventName, publishers: [], consumers: [] };
+}
+
 function parseCanonicalEvents(lines: string[]): CanonicalEvent[] {
   const events: CanonicalEvent[] = [];
   let current: CanonicalEvent | null = null;
@@ -71,13 +110,9 @@ function parseCanonicalEvents(lines: string[]): CanonicalEvent[] {
 
   for (const line of lines) {
     const trimmed = line.trim();
-
-    const eventNameMatch = trimmed.match(/^`([A-Za-z0-9_]+Event)`$/);
-    if (eventNameMatch?.[1]) {
-      if (current) {
-        events.push(current);
-      }
-      current = { name: eventNameMatch[1], publishers: [], consumers: [] };
+    const eventName = /^`(\w+Event)`$/.exec(trimmed)?.[1];
+    if (eventName) {
+      current = beginCanonicalEvent(events, current, eventName);
       mode = null;
       continue;
     }
@@ -86,34 +121,14 @@ function parseCanonicalEvents(lines: string[]): CanonicalEvent[] {
       continue;
     }
 
-    if (trimmed.startsWith('- Published by:')) {
-      mode = 'publishers';
+    const nextMode = resolveListMode(trimmed);
+    if (nextMode) {
+      mode = nextMode;
       continue;
     }
 
-    if (trimmed.startsWith('- Consumed by:')) {
-      mode = 'consumers';
-      continue;
-    }
-
-    if (!trimmed.startsWith('- ')) {
-      continue;
-    }
-
-    if (mode === null) {
-      continue;
-    }
-
-    const backtickedValues = extractBacktickedValues(trimmed);
-    for (const value of backtickedValues) {
-      if (!/^src\/.*\.ts$/.test(value)) {
-        continue;
-      }
-      if (mode === 'publishers') {
-        current.publishers.push(value);
-      } else {
-        current.consumers.push(value);
-      }
+    if (trimmed.startsWith('- ') && mode !== null) {
+      appendEventPaths(current, mode, trimmed);
     }
   }
 
@@ -130,7 +145,7 @@ function parseNotPublishedEvents(lines: string[]): string[] {
   for (const line of lines) {
     const values = extractBacktickedValues(line);
     for (const value of values) {
-      if (/^[A-Za-z0-9_]+Event$/.test(value) && !value.includes('/')) {
+      if (/^\w+Event$/.test(value) && !value.includes('/')) {
         eventNames.add(value);
       }
     }
@@ -172,38 +187,110 @@ function getAllTsFiles(dirPath: string, files: string[] = []): string[] {
   return files;
 }
 
-function hasPublishSite(content: string, eventName: string): boolean {
-  const directPattern = new RegExp(`publish\\(\\s*new\\s+${escapeRegex(eventName)}\\b`, 'm');
-  if (directPattern.test(content)) {
-    return true;
-  }
+function hasDirectPublish(content: string, escaped: string): boolean {
+  return new RegExp(String.raw`publish\(\s*new\s+` + escaped + String.raw`\b`, 'm').test(content);
+}
 
-  const outboxTypePattern = new RegExp(`type\\s*:\\s*['"]${escapeRegex(eventName)}['"]`, 'm');
-  if (outboxTypePattern.test(content)) {
-    return true;
-  }
+function hasCollectorPublish(content: string, escaped: string): boolean {
+  // Publish-after-commit: collect during TX, drain+publish after commit.
+  return new RegExp(String.raw`DomainEventsCollector\.collect\([\s\S]*?new\s+` + escaped + String.raw`\b`, 'm').test(
+    content,
+  );
+}
 
-  const assignmentPattern = new RegExp(`([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*new\\s+${escapeRegex(eventName)}\\b`, 'g');
+function hasOutboxTypePublish(content: string, escaped: string): boolean {
+  return new RegExp(String.raw`type\s*:\s*['"]` + escaped + `['"]`, 'm').test(content);
+}
+
+function collectAssignedEventVariables(content: string, escaped: string): Set<string> {
+  const assignmentPattern = new RegExp(String.raw`([A-Za-z_$]\w*)\s*=\s*new\s+` + escaped + String.raw`\b`, 'g');
   const variableNames = new Set<string>();
   for (const match of content.matchAll(assignmentPattern)) {
     if (match[1]) {
       variableNames.add(match[1]);
     }
   }
+  return variableNames;
+}
 
-  for (const variableName of variableNames) {
-    const publishVariablePattern = new RegExp(`publish\\(\\s*${escapeRegex(variableName)}\\s*\\)`, 'm');
+function hasVariablePublish(content: string, escaped: string): boolean {
+  for (const variableName of collectAssignedEventVariables(content, escaped)) {
+    const publishVariablePattern = new RegExp(
+      String.raw`publish\(\s*` + escapeRegex(variableName) + String.raw`\s*\)`,
+      'm',
+    );
     if (publishVariablePattern.test(content)) {
       return true;
     }
   }
-
   return false;
 }
 
+function hasPublishSite(content: string, eventName: string): boolean {
+  const escaped = escapeRegex(eventName);
+  return (
+    hasDirectPublish(content, escaped) ||
+    hasCollectorPublish(content, escaped) ||
+    hasOutboxTypePublish(content, escaped) ||
+    hasVariablePublish(content, escaped)
+  );
+}
+
 function hasHandlerSite(content: string, eventName: string): boolean {
-  const pattern = new RegExp(`EventsHandler\\(\\s*[^)]*\\b${escapeRegex(eventName)}\\b[^)]*\\)`, 'm');
+  const pattern = new RegExp(
+    String.raw`EventsHandler\(\s*[^)]*\b` + escapeRegex(eventName) + String.raw`\b[^)]*\)`,
+    'm',
+  );
   return pattern.test(content);
+}
+
+function checkPublisherPath(eventName: string, publisherPath: string): Mismatch | null {
+  const absolutePath = path.join(process.cwd(), publisherPath);
+  if (!fs.existsSync(absolutePath)) {
+    return {
+      eventName,
+      kind: 'missing-publisher-file',
+      expected: publisherPath,
+      details: 'Publisher file from docs does not exist',
+    };
+  }
+
+  const content = fs.readFileSync(absolutePath, 'utf-8');
+  if (hasPublishSite(content, eventName)) {
+    return null;
+  }
+
+  return {
+    eventName,
+    kind: 'missing-publish-site',
+    expected: publisherPath,
+    details:
+      'Expected eventBus.publish(new EventName), DomainEventsCollector.collect(..., new EventName), or outbox type: EventName pattern not found',
+  };
+}
+
+function checkConsumerPath(eventName: string, consumerPath: string): Mismatch | null {
+  const absolutePath = path.join(process.cwd(), consumerPath);
+  if (!fs.existsSync(absolutePath)) {
+    return {
+      eventName,
+      kind: 'missing-consumer-file',
+      expected: consumerPath,
+      details: 'Consumer file from docs does not exist',
+    };
+  }
+
+  const content = fs.readFileSync(absolutePath, 'utf-8');
+  if (hasHandlerSite(content, eventName)) {
+    return null;
+  }
+
+  return {
+    eventName,
+    kind: 'missing-handler',
+    expected: consumerPath,
+    details: 'Expected @EventsHandler(EventName) pattern not found',
+  };
 }
 
 function checkCanonicalEvents(contract: EventContract): {
@@ -218,51 +305,17 @@ function checkCanonicalEvents(contract: EventContract): {
   for (const event of contract.canonicalEvents) {
     for (const publisherPath of event.publishers) {
       publishersChecked += 1;
-      const absolutePath = path.join(process.cwd(), publisherPath);
-
-      if (!fs.existsSync(absolutePath)) {
-        mismatches.push({
-          eventName: event.name,
-          kind: 'missing-publisher-file',
-          expected: publisherPath,
-          details: 'Publisher file from docs does not exist',
-        });
-        continue;
-      }
-
-      const content = fs.readFileSync(absolutePath, 'utf-8');
-      if (!hasPublishSite(content, event.name)) {
-        mismatches.push({
-          eventName: event.name,
-          kind: 'missing-publish-site',
-          expected: publisherPath,
-          details: 'Expected eventBus.publish(new EventName) or outbox type: EventName pattern not found',
-        });
+      const mismatch = checkPublisherPath(event.name, publisherPath);
+      if (mismatch) {
+        mismatches.push(mismatch);
       }
     }
 
     for (const consumerPath of event.consumers) {
       consumersChecked += 1;
-      const absolutePath = path.join(process.cwd(), consumerPath);
-
-      if (!fs.existsSync(absolutePath)) {
-        mismatches.push({
-          eventName: event.name,
-          kind: 'missing-consumer-file',
-          expected: consumerPath,
-          details: 'Consumer file from docs does not exist',
-        });
-        continue;
-      }
-
-      const content = fs.readFileSync(absolutePath, 'utf-8');
-      if (!hasHandlerSite(content, event.name)) {
-        mismatches.push({
-          eventName: event.name,
-          kind: 'missing-handler',
-          expected: consumerPath,
-          details: 'Expected @EventsHandler(EventName) pattern not found',
-        });
+      const mismatch = checkConsumerPath(event.name, consumerPath);
+      if (mismatch) {
+        mismatches.push(mismatch);
       }
     }
   }

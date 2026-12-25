@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class BookingConfirmedEvent implements IEvent {
+export class BookingConfirmedEvent {
   readonly type = 'BookingConfirmed' as const;
 
   constructor(

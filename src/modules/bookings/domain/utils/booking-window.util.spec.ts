@@ -49,6 +49,20 @@ describe('BookingWindowUtil', () => {
       expect(result.end.getMinutes()).toBe(0);
     });
 
+    it("reads the start time on the studio's own calendar day", () => {
+      // 22:00Z on the 7th is already the 8th in Baghdad.
+      const window = computeBookingWindow(new Date('2032-03-07T22:00:00.000Z'), '01:00', 60, 'Asia/Baghdad');
+      expect(window.start.toISOString()).toBe('2032-03-07T22:00:00.000Z');
+      expect(window.end.toISOString()).toBe('2032-03-07T23:00:00.000Z');
+    });
+
+    it('keeps the wall-clock start across a clock change', () => {
+      const start = (day: string) =>
+        computeBookingWindow(new Date(`${day}T12:00:00.000Z`), '10:00', 60, 'Europe/Paris').start.toISOString();
+      expect(start('2032-03-27')).toBe('2032-03-27T09:00:00.000Z');
+      expect(start('2032-03-28')).toBe('2032-03-28T08:00:00.000Z');
+    });
+
     it('should add durationMinutes correctly', () => {
       const eventDate = new Date('2024-06-15T08:00:00.000Z');
       const result = computeBookingWindow(eventDate, '10:00', 60);

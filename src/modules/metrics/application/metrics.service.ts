@@ -14,7 +14,12 @@ export class MetricsService {
   readonly activeConnections: Gauge<string>;
   readonly dbQueryDuration: Histogram<string>;
   readonly outboxPendingGauge: Gauge<string>;
+  /** p95 age of PENDING outbox rows (seconds). Freshness SLO / alert: softy_outbox_pending_age_p95_seconds */
+  readonly outboxPendingAgeP95Seconds: Gauge<string>;
   readonly outboxDeadLetterTotal: Counter<string>;
+  readonly dbPoolWaiting: Gauge<string>;
+  readonly dbPoolTotal: Gauge<string>;
+  readonly dbPoolIdle: Gauge<string>;
 
   constructor(private readonly metricsFactory: MetricsFactory) {
     this.httpRequestsTotal = this.metricsFactory.getOrCreateCounter({
@@ -47,11 +52,44 @@ export class MetricsService {
       help: 'Count of outbox events awaiting dispatch',
     });
 
+    this.outboxPendingAgeP95Seconds = this.metricsFactory.getOrCreateGauge({
+      name: 'softy_outbox_pending_age_p95_seconds',
+      help: 'p95 age in seconds of PENDING outbox events (0 when empty)',
+    });
+
     this.outboxDeadLetterTotal = this.metricsFactory.getOrCreateCounter({
       name: 'softy_outbox_dead_letter_total',
       help: 'Outbox events moved to dead letter',
       labelNames: ['eventType'],
     });
+
+    this.dbPoolWaiting = this.metricsFactory.getOrCreateGauge({
+      name: 'softy_db_pool_waiting',
+      help: 'Clients waiting for a free Postgres pool connection',
+    });
+
+    this.dbPoolTotal = this.metricsFactory.getOrCreateGauge({
+      name: 'softy_db_pool_total',
+      help: 'Total connections in the Node Postgres pool',
+    });
+
+    this.dbPoolIdle = this.metricsFactory.getOrCreateGauge({
+      name: 'softy_db_pool_idle',
+      help: 'Idle connections in the Node Postgres pool',
+    });
+  }
+
+  /** Update outbox freshness gauges (WP-7.2). */
+  setOutboxPendingStats(pendingCount: number, ageP95Seconds: number): void {
+    this.outboxPendingGauge.set(Math.max(0, pendingCount));
+    this.outboxPendingAgeP95Seconds.set(Math.max(0, ageP95Seconds));
+  }
+
+  /** Update Node pg pool gauges (POOL_SIZING / WP-7.1.c). */
+  setDbPoolStats(waiting: number, total: number, idle: number): void {
+    this.dbPoolWaiting.set(Math.max(0, waiting));
+    this.dbPoolTotal.set(Math.max(0, total));
+    this.dbPoolIdle.set(Math.max(0, idle));
   }
   /**
    * Retrieve all Prometheus metrics as a string.

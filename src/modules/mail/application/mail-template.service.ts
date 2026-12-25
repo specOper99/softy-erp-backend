@@ -1,11 +1,11 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as Handlebars from 'handlebars';
-import sanitizeHtml from 'sanitize-html';
 import { TenantAwareRepository } from '../../../common/repositories/tenant-aware.repository';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { toErrorMessage } from '../../../common/utils/error.util';
-import { EmailTemplate } from '../domain/entities';
+import { toPlainText } from '../../../common/utils/plain-text.util';
+import { EmailTemplate } from '../infrastructure/persistence/email-template.entity';
 
 const EMAIL_TEMPLATE_REPO_TOKEN = 'EMAIL_TEMPLATE_TENANT_REPO';
 
@@ -68,7 +68,7 @@ export class MailTemplateService {
         });
 
         if (dbTemplate) {
-          const compiled = Handlebars.compile(dbTemplate.content);
+          const compiled = Handlebars.compile(this.escapeEveryValue(dbTemplate.content));
           const html = compiled(context);
           return { html };
         }
@@ -78,6 +78,11 @@ export class MailTemplateService {
     }
 
     return { template: fileTemplate };
+  }
+
+  /** Values are plain text, so `{{{name}}}` and `{{&name}}` in a studio's template are escaped like `{{name}}`. */
+  private escapeEveryValue(template: string): string {
+    return template.replace(/\{\{\{([^{}]*)\}\}\}/g, '{{$1}}').replace(/\{\{(~?)\s*&/g, '{{$1');
   }
 
   /**
@@ -96,12 +101,12 @@ export class MailTemplateService {
   }
 
   /**
-   * Recursively sanitize all string values in an object to prevent XSS in email templates
+   * Recursively turn all string values in an object into plain text; the templates escape it
    */
   recursiveSanitize<T>(context: T): T {
     if (typeof context !== 'object' || context === null) {
       if (typeof context === 'string') {
-        return sanitizeHtml(context) as unknown as T;
+        return toPlainText(context) as unknown as T;
       }
       return context;
     }
@@ -114,7 +119,7 @@ export class MailTemplateService {
     const sanitized = {} as Record<string, unknown>;
     const obj = context as Record<string, unknown>;
     for (const key in obj) {
-      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      if (Object.hasOwn(obj, key)) {
         sanitized[key] = this.recursiveSanitize(obj[key]);
       }
     }
@@ -136,17 +141,17 @@ export class MailTemplateService {
   /**
    * Format a number as currency
    */
-  formatCurrency(amount: number): string {
+  formatCurrency(amount: number, currency = 'USD'): string {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: 'USD',
+      currency,
     }).format(amount);
   }
 
   /**
    * Build common email context with company info and current year
    */
-  buildCommonContext(additionalContext: Record<string, unknown> = {}): Record<string, unknown> {
+  buildCommonContext(additionalContext?: Record<string, unknown>): Record<string, unknown> {
     return {
       ...additionalContext,
       year: new Date().getFullYear(),

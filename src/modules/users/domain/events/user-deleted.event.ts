@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class UserDeletedEvent implements IEvent {
+export class UserDeletedEvent {
   constructor(
     public readonly userId: string,
     public readonly tenantId: string,

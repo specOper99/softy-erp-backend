@@ -27,4 +27,7 @@ export class SessionInfoDto {
 
   @ApiProperty()
   isExpired: boolean;
+
+  @ApiProperty({ description: 'The session this request was made with' })
+  isCurrent: boolean;
 }

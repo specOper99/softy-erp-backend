@@ -14,7 +14,9 @@ export interface PnLTransactionRaw {
 
 export interface PnLEntry {
   period: string;
+  /** After refunds. */
   income: number;
+  refunds: number;
   expenses: number;
   payroll: number;
   net: number;

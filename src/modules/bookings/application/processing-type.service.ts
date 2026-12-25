@@ -13,10 +13,11 @@ export class ProcessingTypeService {
     private readonly catalogService: CatalogService,
   ) {}
 
-  async findAll(filter: { packageId?: string } = {}): Promise<ProcessingType[]> {
+  async findAll(filter?: { packageId?: string }): Promise<ProcessingType[]> {
+    const { packageId } = filter ?? {};
     const tenantId = TenantContextService.getTenantIdOrThrow();
     return this.repository.find({
-      where: filter.packageId ? { tenantId, packageId: filter.packageId } : { tenantId },
+      where: packageId ? { tenantId, packageId } : { tenantId },
       order: { sortOrder: 'ASC', name: 'ASC' },
     });
   }

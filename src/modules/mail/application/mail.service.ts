@@ -107,13 +107,11 @@ export class MailService {
     return this.senderService.sendSuspiciousActivityAlert(data, locale);
   }
 
-  // ==================== QUEUE-ONLY METHODS (cancellation, payment receipt) ====================
-
-  async sendCancellationEmail(payload: CancellationEmailData): Promise<void> {
-    return this.queueService.queueCancellationEmail(payload);
+  async sendCancellationEmail(data: CancellationEmailData, locale = 'en'): Promise<EmailResult> {
+    return this.senderService.sendCancellationEmail(data, locale);
   }
 
-  async sendPaymentReceipt(payload: PaymentReceiptEmailData): Promise<void> {
-    return this.queueService.queuePaymentReceipt(payload);
+  async sendPaymentReceipt(data: PaymentReceiptEmailData, locale = 'en'): Promise<EmailResult> {
+    return this.senderService.sendPaymentReceipt(data, locale);
   }
 }

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -28,12 +29,14 @@ import { PlatformUser } from './domain/entities/platform-user.entity';
 import { TenantLifecycleEvent } from './domain/entities/tenant-lifecycle-event.entity';
 import { PlatformPermissionsGuard } from './infrastructure/guards/platform-permissions.guard';
 import { RequireReasonGuard } from './infrastructure/guards/require-reason.guard';
+import { ImpersonationAuditInterceptor } from './infrastructure/interceptors/impersonation-audit.interceptor';
 import { ImpersonationService } from './application/impersonation.service';
 import { MFAService } from './application/mfa.service';
 import { PlatformAnalyticsService } from './application/platform-analytics.service';
 import { PlatformAuditService } from './application/platform-audit.service';
 import { PlatformSecurityService } from './application/platform-security.service';
 import { PlatformTenantService } from './application/platform-tenant.service';
+import { ImpersonationCleanupCron } from './infrastructure/cron/impersonation-cleanup.cron';
 import { TenantDeletionCron } from './infrastructure/cron/tenant-deletion.cron';
 import { TenantDeletionExecutorService } from './application/tenant-deletion-executor.service';
 import { TenantPurgeService } from './application/tenant-purge.service';
@@ -86,12 +89,14 @@ import { TenantPurgeService } from './application/tenant-purge.service';
     TenantPurgeService,
     TenantDeletionExecutorService,
     TenantDeletionCron,
+    ImpersonationCleanupCron,
     ImpersonationService,
     MFAService,
     PlatformJwtStrategy,
     PlatformJwtAuthGuard,
     PlatformPermissionsGuard,
     RequireReasonGuard,
+    { provide: APP_INTERCEPTOR, useClass: ImpersonationAuditInterceptor },
   ],
   exports: [TypeOrmModule],
 })

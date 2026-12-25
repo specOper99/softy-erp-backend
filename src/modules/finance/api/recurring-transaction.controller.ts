@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CursorPaginationDto } from '../../../common/dto/cursor-pagination.dto';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { MfaRequired } from '../../auth/infrastructure/decorators/mfa-required.decorator';
 import { JwtAuthGuard } from '../../auth/infrastructure/guards/jwt-auth.guard';
@@ -33,7 +33,7 @@ export class RecurringTransactionController {
     deprecated: true,
     description: 'Use /finance/recurring-transactions/cursor for better performance with large datasets.',
   })
-  findAll(@Query() query: PaginationDto) {
+  findAll(@Query() query: CombinedPaginationDto) {
     return this.recurringTransactionService.findAll(query);
   }
 

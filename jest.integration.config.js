@@ -21,17 +21,15 @@ module.exports = {
   ],
   coverageDirectory: './coverage/integration',
   testEnvironment: 'node',
-  moduleNameMapper: pathsToModuleNameMapper(compilerOptions.paths || {}, {
-    prefix: '<rootDir>/',
-  }),
+  moduleNameMapper: {
+    ...pathsToModuleNameMapper(compilerOptions.paths || {}, { prefix: '<rootDir>/' }),
+    '^htmlparser2$': '<rootDir>/test/__mocks__/htmlparser2.js',
+  },
   testTimeout: 30000, // 30s for integration tests
   maxWorkers: 1, // Run integration tests sequentially
-  // forceExit is intentionally omitted: TESTCONTAINERS_RYUK_DISABLED=true (set in
-  // test:db:integration / test:integration scripts) prevents the Ryuk reaper TCP
-  // handle, and all DataSources use allowExitOnIdle:true so pg pools release the
-  // event loop after destroy(). The process now exits naturally.
-  globalSetup: '<rootDir>/test/integration/setup.ts',
-  globalTeardown: '<rootDir>/test/integration/teardown.ts',
+  globalSetup: '<rootDir>/test/jest-global-setup.ts',
+  globalTeardown: '<rootDir>/test/jest-global-teardown.ts',
+  setupFilesAfterEnv: ['<rootDir>/test/jest-environment-setup.ts', '<rootDir>/test/jest-setup.ts'],
   testPathIgnorePatterns: ['<rootDir>/.worktrees/', '<rootDir>/dist/'],
   modulePathIgnorePatterns: ['<rootDir>/.worktrees/', '<rootDir>/dist/'],
   coverageThreshold: {

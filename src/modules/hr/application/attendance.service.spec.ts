@@ -4,7 +4,7 @@ import { Test } from '@nestjs/testing';
 import type { DeleteResult } from 'typeorm';
 import type { MockRepository } from '../../../../test/helpers/mock-factories';
 import { createMockRepository, mockTenantContext } from '../../../../test/helpers/mock-factories';
-import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import type { CreateAttendanceDto, UpdateAttendanceDto } from '../api/dto/attendance.dto';
 import type { Attendance } from '../domain/entities/attendance.entity';
 import { AttendanceService } from './attendance.service';
@@ -123,7 +123,7 @@ describe('AttendanceService', () => {
     it('should return all attendance records', async () => {
       attendanceRepo.find.mockResolvedValue([mockAttendance] as unknown as Attendance[]);
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
       const result = await service.findAll(query);
 
       expect(attendanceRepo.find).toHaveBeenCalledWith({
@@ -138,7 +138,7 @@ describe('AttendanceService', () => {
     it('should filter by userId', async () => {
       attendanceRepo.find.mockResolvedValue([mockAttendance] as unknown as Attendance[]);
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
       query.take = 10;
 
       const result = await service.findAll(query, 'user-1');
@@ -157,7 +157,7 @@ describe('AttendanceService', () => {
         throw new BadRequestException('common.tenant_missing');
       });
 
-      const query = new PaginationDto();
+      const query = new CombinedPaginationDto();
       await expect(service.findAll(query)).rejects.toThrow(BadRequestException);
     });
   });

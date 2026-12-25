@@ -12,5 +12,8 @@
   "request_timeout": "Délai d'attente de la requête webhook dépassé",
   "upstream_http_error": "Le point de terminaison du webhook a renvoyé HTTP {statusCode} {statusMessage}",
   "missing_response_status": "Code de statut de réponse HTTP manquant",
-  "operation_aborted": "L'opération a été annulée"
+  "operation_aborted": "L'opération a été annulée",
+  "delivery_not_found": "Livraison webhook introuvable",
+  "delivery_not_replayable": "Seules les livraisons en échec ou en nouvelle tentative peuvent être rejouées",
+  "delivery_payload_invalid": "La charge utile de livraison n'a pas les champs d'événement requis"
 }

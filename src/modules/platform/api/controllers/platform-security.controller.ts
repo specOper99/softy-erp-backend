@@ -32,14 +32,13 @@ import { PlatformPermission } from '../../domain/enums/platform-permission.enum'
 import { PlatformJwtAuthGuard } from '../../infrastructure/guards/platform-jwt-auth.guard';
 import { PlatformPermissionsGuard } from '../../infrastructure/guards/platform-permissions.guard';
 import { RequireReasonGuard } from '../../infrastructure/guards/require-reason.guard';
+import type { PlatformValidatedUser } from '../../infrastructure/strategies/platform-jwt.strategy';
 import { PlatformSecurityService } from '../../application/platform-security.service';
 
 interface PlatformSecurityRequest {
   ip?: string;
   connection?: { remoteAddress?: string };
-  user: {
-    userId: string;
-  };
+  user: Pick<PlatformValidatedUser, 'id'>;
 }
 
 /**
@@ -92,7 +91,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
     return TenantContextService.run(tenantId, async () =>
       this.securityService.forceTenantAdminPasswordReset(
         { tenantId, reason: dto.reason, notifyUser: dto.notifyUser },
-        req.user.userId,
+        req.user.id,
         ipAddress,
       ),
     );
@@ -126,7 +125,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
     await TenantContextService.run(tenantId, async () =>
       this.securityService.forcePasswordReset(
         { tenantId, userId, reason: dto.reason, notifyUser: dto.notifyUser },
-        req.user.userId,
+        req.user.id,
         ipAddress,
       ),
     );
@@ -164,7 +163,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
   ) {
     const ipAddress: string = req.ip ?? req.connection?.remoteAddress ?? 'unknown';
     const count = await TenantContextService.run(tenantId, async () =>
-      this.securityService.revokeAllSessions({ tenantId, reason: dto.reason }, req.user.userId, ipAddress),
+      this.securityService.revokeAllSessions({ tenantId, reason: dto.reason }, req.user.id, ipAddress),
     );
     return { revokedSessions: count };
   }
@@ -194,7 +193,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
     await TenantContextService.run(tenantId, async () =>
       this.securityService.updateIpAllowlist(
         { tenantId, allowedIps: dto.ipAddresses, reason: dto.reason },
-        req.user.userId,
+        req.user.id,
         ipAddress,
       ),
     );
@@ -241,7 +240,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
           reason: dto.reason,
           dataCategories: dto.dataCategories,
         },
-        req.user.userId,
+        req.user.id,
         ipAddress,
       ),
     );
@@ -283,7 +282,7 @@ Resolves the oldest active ADMIN user for the tenant and triggers the same flow 
     return TenantContextService.run(tenantId, async () =>
       this.securityService.initiateDataDeletion(
         { tenantId, scheduleDate, reason: dto.reason, hardDelete: dto.hardDelete },
-        req.user.userId,
+        req.user.id,
         ipAddress,
       ),
     );

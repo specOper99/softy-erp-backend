@@ -17,5 +17,7 @@
   "invalid_date_format": "ڕێکەوت دەبێت بە شێوازی YYYY-MM-DD بێت",
   "invalid_time_format": "کات دەبێت بە شێوازی HH:mm بێت",
   "availability_slot_overlap": "ئەم خانەی دەستپێکردنی کاتی دابینکردن لەگەڵ خانەیەکی هەبوو کێشە دەکات",
-  "availability_slot_start_must_be_before_end": "Saeta destpêkirinê divê berî saeta dawîbûnê be"
+  "availability_slot_start_must_be_before_end": "Saeta destpêkirinê divê berî saeta dawîbûnê be",
+  "payout_gateway_disabled": "مووچە جێبەجێ نەکرا چونکە پارەدانی مووچە لەم سێرڤەرەدا ناچالاکە. داوا لە بەڕێوەبەر بکە ڕێگایەکی پارەدان چالاک بکات، پاشان دووبارە مووچە جێبەجێ بکە",
+  "profile_restore_conflict": "ئەم کارمەندە پێشتر پرۆفایلێکی چالاکی هەیە، بۆیە ناتوانرێت پرۆفایلە سڕاوەکە بگەڕێنرێتەوە"
 }

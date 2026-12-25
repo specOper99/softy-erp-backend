@@ -15,7 +15,7 @@ import { AvailabilityCacheOwnerService } from '../../../common/cache/availabilit
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import { Transaction } from '../../finance/domain/entities/transaction.entity';
 import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
-import { FinanceService } from '../../finance/application/finance.service';
+import { FINANCE_POSTING_PORT } from '../../finance/application/ports/finance-posting.port';
 import { TaskAssignee } from '../../tasks/domain/entities/task-assignee.entity';
 import { Task } from '../../tasks/domain/entities/task.entity';
 import { TimeEntry, TimeEntryStatus } from '../../tasks/domain/entities/time-entry.entity';
@@ -89,6 +89,15 @@ describe('BookingWorkflowService', () => {
       return Promise.resolve(maybeEntity || targetOrEntity);
     });
     (mockQR.manager.find as jest.Mock).mockResolvedValue([]);
+    // Timezone, day lock and wallets: UTC, and every commission was credited as pending.
+    (mockQR.manager as unknown as { query: jest.Mock }).query = jest.fn(
+      (sql: string, [, userIds]: [string, string[]]) => {
+        if (sql.includes('FROM tenants')) return Promise.resolve([{ timezone: 'UTC' }]);
+        if (sql.includes('FROM employee_wallets'))
+          return Promise.resolve(userIds.map((userId) => ({ userId, pending: '1000' })));
+        return Promise.resolve([]);
+      },
+    );
 
     dataSource = createMockDataSource() as unknown as DataSource;
     (dataSource as unknown as { manager: { findOne: jest.Mock; create: jest.Mock; save: jest.Mock } }).manager = {
@@ -123,7 +132,7 @@ describe('BookingWorkflowService', () => {
       providers: [
         BookingWorkflowService,
         {
-          provide: FinanceService,
+          provide: FINANCE_POSTING_PORT,
           useValue: {
             createTransactionWithManager: jest.fn().mockResolvedValue({ id: 'tx-1' }),
             notifyTransactionCreated: jest.fn().mockResolvedValue(undefined),
@@ -161,7 +170,7 @@ describe('BookingWorkflowService', () => {
     }).compile();
 
     service = module.get<BookingWorkflowService>(BookingWorkflowService);
-    financeService = module.get<FinanceService>(FinanceService);
+    financeService = module.get(FINANCE_POSTING_PORT);
     auditService = module.get<AuditPublisher>(AuditPublisher);
     eventBus = module.get<EventBus>(EventBus);
   });
@@ -787,21 +796,12 @@ describe('BookingWorkflowService', () => {
 
       await service.cancelBooking('booking-1', { reason: 'Client request' });
 
-      expect(financeService.transferPendingCommission).toHaveBeenCalledTimes(2);
-      expect(financeService.transferPendingCommission).toHaveBeenNthCalledWith(
-        1,
-        queryRunner.manager,
-        'user-a',
-        undefined,
-        10,
-      );
-      expect(financeService.transferPendingCommission).toHaveBeenNthCalledWith(
-        2,
-        queryRunner.manager,
-        'user-b',
-        undefined,
-        15,
-      );
+      // The assignee known only from the task itself was credited too, so nobody keeps pending for a cancelled task.
+      expect((financeService.transferPendingCommission as jest.Mock).mock.calls).toEqual([
+        [queryRunner.manager, 'legacy-user-1', undefined, 99],
+        [queryRunner.manager, 'user-a', undefined, 10],
+        [queryRunner.manager, 'user-b', undefined, 15],
+      ]);
     });
 
     it('nets INCOME minus REFUND and clears amountPaid on cancel', async () => {
@@ -921,6 +921,15 @@ describe('BookingWorkflowService', () => {
       expect(event.tenantId).toBe('tenant-1');
       expect(availabilityCacheOwner.delAvailability).toHaveBeenCalled();
     });
+
+    it('completes a booking that has no tasks', async () => {
+      (queryRunner.manager.findOne as jest.Mock).mockResolvedValue({ ...mockBooking, status: BookingStatus.CONFIRMED });
+      (queryRunner.manager.find as jest.Mock).mockResolvedValue([]);
+
+      await service.completeBooking('booking-1');
+
+      expect(eventBus.publish).toHaveBeenCalledWith(expect.any(BookingCompletedEvent));
+    });
   });
 
   describe('duplicateBooking', () => {
@@ -946,7 +955,7 @@ describe('BookingWorkflowService', () => {
       expect(dataSource.transaction).toHaveBeenCalled();
       expect(queryRunner.manager.findOne).toHaveBeenCalledWith(Booking, {
         where: { id: 'booking-1', tenantId: 'tenant-1' },
-        relations: ['client', 'servicePackage'],
+        relations: ['client', 'servicePackage', 'processingTypes'],
       });
       expect(mockCreate).toHaveBeenCalledWith(
         Booking,

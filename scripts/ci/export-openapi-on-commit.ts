@@ -30,6 +30,7 @@ if (!existsSync(join(frontendRoot, 'package.json'))) {
 run('export backend OpenAPI cache', 'npm', ['run', 'openapi:export'], backendRoot, {
   OPENAPI_EXPORT_PATH: frontendOpenApiCache,
 });
+run('copy it to packages/contracts', 'npm', ['run', 'build'], join(backendRoot, 'packages', 'contracts'));
 run('sync frontend OpenAPI generated types', 'npm', ['run', 'api:sync:local'], frontendRoot);
 run('write frontend endpoint coverage report', 'npm', ['run', 'api:coverage'], frontendRoot);
 run('refresh frontend capability map', 'npm', ['run', 'generate:capabilities'], frontendRoot);

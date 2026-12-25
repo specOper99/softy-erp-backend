@@ -74,8 +74,8 @@ jobs:
 
       - name: Check OpenAPI export drift
         run: |
-          npm run openapi:export
-          git diff --exit-code ../frontend/src/api/openapi.remote.json
+          OPENAPI_EXPORT_PATH=packages/contracts/openapi.json npm run openapi:export
+          git diff --exit-code packages/contracts/openapi.json
 
       - name: Check Event Contract
         run: npm run check:event-contract

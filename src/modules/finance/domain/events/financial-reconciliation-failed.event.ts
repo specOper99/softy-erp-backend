@@ -1,5 +1,3 @@
-import type { IEvent } from '@nestjs/cqrs';
-
 /**
  * FinancialReconciliationFailedEvent
  *
@@ -11,7 +9,7 @@ import type { IEvent } from '@nestjs/cqrs';
  * - Audit trail of failed financial operations
  * - Potential automated retry mechanisms
  */
-export class FinancialReconciliationFailedEvent implements IEvent {
+export class FinancialReconciliationFailedEvent {
   constructor(
     /** ID of the booking that triggered the reconciliation */
     public readonly bookingId: string,

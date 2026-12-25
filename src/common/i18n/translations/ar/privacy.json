@@ -5,5 +5,12 @@
   "invalid_user_id_format": "تنسيق معرف المستخدم غير صالح",
   "invalid_file_path": "مسار الملف غير صالح",
   "invalid_request_type": "نوع الطلب غير صالح",
-  "consent_grant_required": "يجب على المستخدم منح موافقة {type} للمتابعة"
+  "consent_grant_required": "يجب على المستخدم منح موافقة {type} للمتابعة",
+  "invalid_transition": "لا يمكن الانتقال بطلب الخصوصية من {from} إلى {to}",
+  "admin_required": "يتطلب هذا الإجراء دور المسؤول",
+  "export_not_ready": "التصدير غير جاهز للتنزيل",
+  "export_expired": "انتهت صلاحية رابط تنزيل التصدير",
+  "export_too_large": "حجم التصدير يتجاوز الحد الأقصى المسموح",
+  "legal_hold_blocks_deletion": "الحجز القانوني يمنع الحذف لهذا الطلب",
+  "self_approval_forbidden": "يجب أن يوافق مسؤول آخر على طلبك"
 }

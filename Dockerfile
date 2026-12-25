@@ -5,6 +5,7 @@ WORKDIR /app
 
 # Install dependencies (lockfile must stay compatible with npm 10+ — see package.json packageManager)
 COPY package*.json ./
+COPY packages ./packages
 RUN npm install -g npm@11.12.1 \
     && HUSKY=0 NODE_ENV=development npm ci --include=dev
 
@@ -28,6 +29,8 @@ RUN addgroup -g 65532 -S nonroot && adduser -u 65532 -S nonroot -G nonroot
 # Copy built application from builder
 COPY --from=builder --chown=65532:65532 /app/dist ./dist
 COPY --from=builder --chown=65532:65532 /app/node_modules ./node_modules
+# node_modules/@softy/* are links into this folder.
+COPY --from=builder --chown=65532:65532 /app/packages ./packages
 COPY --from=builder --chown=65532:65532 /app/package*.json ./
 
 # Create writable logs directory for Winston file transport (production)

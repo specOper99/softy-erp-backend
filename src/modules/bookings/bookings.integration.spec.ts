@@ -10,8 +10,8 @@ import type { StartedTestContainer } from 'testcontainers';
 import { GenericContainer, Wait } from 'testcontainers';
 import type { Repository } from 'typeorm';
 import { DataSource } from 'typeorm';
+import { initializeTransactionalContext } from 'typeorm-transactional';
 import { randomUUID } from 'node:crypto';
-import { TransformInterceptor } from '../../common/interceptors';
 import { IpRateLimitGuard } from '../../common/guards/ip-rate-limit.guard';
 import { Client } from '../clients/domain/entities/client.entity';
 import { Booking } from './domain/entities/booking.entity';
@@ -27,6 +27,7 @@ import { TaskStatus } from '../tasks/domain/enums/task-status.enum';
 import { Tenant } from '../tenants/domain/entities/tenant.entity';
 import { User } from '../users/domain/entities/user.entity';
 import { Role } from '../users/domain/enums/role.enum';
+import { TEST_SECRETS } from '../../../test/secrets';
 
 class MockThrottlerGuard extends ThrottlerGuard {
   protected override handleRequest(): Promise<boolean> {
@@ -48,6 +49,7 @@ type TenantFixture = {
   adminToken: string;
   staffUserId: string;
   packageId: string;
+  processingTypeId: string;
   clientId: string;
 };
 
@@ -187,7 +189,7 @@ const closeRedisCacheClient = async (app: INestApplication): Promise<void> => {
 describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
   let app: INestApplication;
   let dataSource: DataSource;
-  let redisContainer: StartedTestContainer;
+  let redisContainer: StartedTestContainer | undefined;
   let tenantRepository: Repository<Tenant>;
   let userRepository: Repository<User>;
   let clientRepository: Repository<Client>;
@@ -207,8 +209,8 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
 
   const seedTenantFixture = async (): Promise<SeedResult> => {
     const suffix = randomUUID().slice(0, 8);
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
-    const staffPassword = process.env.SEED_STAFF_PASSWORD || 'softYERP123!';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
+    const staffPassword = process.env.SEED_STAFF_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
 
     const tenant = await tenantRepository.save({
       name: `Tenant ${suffix}`,
@@ -245,20 +247,21 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
       tenantId: tenant.id,
     });
 
-    const processingType = await processingTypeRepository.save({
-      name: `ProcessingType ${suffix}`,
-      description: 'Integration processing type',
-      defaultCommissionAmount: 100,
-      price: 500,
-      tenantId: tenant.id,
-    });
-
     const servicePackage = await packageRepository.save({
       name: `Package ${suffix}`,
       description: 'Integration package',
       price: 2000,
       requiredStaffCount: 1,
       durationMinutes: 60,
+      tenantId: tenant.id,
+    });
+
+    const processingType = await processingTypeRepository.save({
+      packageId: servicePackage.id,
+      name: `ProcessingType ${suffix}`,
+      description: 'Integration processing type',
+      defaultCommissionAmount: 100,
+      price: 500,
       tenantId: tenant.id,
     });
 
@@ -281,7 +284,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
   const bootstrapTenantFixture = async (): Promise<TenantFixture> => {
     const seeded = await seedTenantFixture();
     const tenantHost = `${seeded.tenant.id}.example.com`;
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
 
     const loginResponse = await request(app.getHttpServer()).post('/api/v1/auth/login').set('Host', tenantHost).send({
       email: seeded.admin.email,
@@ -298,6 +301,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
       adminToken,
       staffUserId: seeded.staff.id,
       packageId: seeded.servicePackage.id,
+      processingTypeId: seeded.processingType.id,
       clientId: seeded.client.id,
     };
   };
@@ -312,6 +316,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
         packageId: fixture.packageId,
         eventDate: payload.eventDate,
         startTime: payload.startTime,
+        processingTypeIds: [fixture.processingTypeId],
         notes: 'bookings integration scenario',
       })
       .expect(201);
@@ -365,8 +370,8 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
     process.env.DB_SYNCHRONIZE = 'false';
     process.env.DISABLE_RATE_LIMITING = 'true';
     process.env.RATE_LIMIT_ENABLED = 'false';
-    process.env.SEED_ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
-    process.env.SEED_STAFF_PASSWORD = process.env.SEED_STAFF_PASSWORD || 'softYERP123!';
+    process.env.SEED_ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
+    process.env.SEED_STAFF_PASSWORD = process.env.SEED_STAFF_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
     process.env.JWT_SECRET = process.env.JWT_SECRET || 'integrationJwtSecret12345678901234567890';
     process.env.PLATFORM_JWT_SECRET = process.env.PLATFORM_JWT_SECRET || 'integrationPlatformSecret123456789012345';
     process.env.CURSOR_SECRET = process.env.CURSOR_SECRET || 'integrationCursorSecret12345678901234567';
@@ -380,6 +385,8 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
     const redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
     process.env.REDIS_URL = redisUrl;
 
+    // main.ts does this before the app starts.
+    initializeTransactionalContext();
     const { AppModule } = jest.requireActual('../../app.module') as {
       AppModule: new (...args: never[]) => unknown;
     };
@@ -409,7 +416,6 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
         transformOptions: { enableImplicitConversion: true },
       }),
     );
-    app.useGlobalInterceptors(new TransformInterceptor());
     await app.init();
 
     dataSource = app.get(DataSource);
@@ -429,6 +435,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
       await closeRedisCacheClient(app);
       await app.close();
     }
+    await redisContainer?.stop();
   });
 
   it('blocks staff conflicts on create, confirm, and reschedule with booking.staff_conflict', async () => {
@@ -575,7 +582,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
       })
       .expect(400);
 
-    expect(response.body.message).toContain('booking.cannot_reschedule_with_in_progress_tasks');
+    expect(response.body.code).toBe('booking.cannot_reschedule_with_in_progress_tasks');
   });
 
   it('cancels booking with one reversal transaction and remains idempotent on repeated cancel', async () => {
@@ -588,6 +595,13 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
 
     const confirmResponse = await confirmBooking(fixture, bookingId);
     expect(confirmResponse.status).toBe(200);
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/bookings/${bookingId}/payments`)
+      .set('Host', fixture.tenantHost)
+      .set('Authorization', `Bearer ${fixture.adminToken}`)
+      .send({ amount: 500 })
+      .expect(201);
 
     await request(app.getHttpServer())
       .patch(`/api/v1/bookings/${bookingId}/cancel`)
@@ -661,7 +675,7 @@ describe('Bookings Integration - Conflict/Reschedule/Cancel', () => {
       .send({ status: BookingStatus.CONFIRMED })
       .expect(400);
 
-    expect(response.body.message).toContain('booking.lifecycle_status_requires_workflow');
+    expect(response.body.code).toBe('booking.lifecycle_status_requires_workflow');
 
     const persisted = await bookingRepository.findOneByOrFail({ id: bookingId, tenantId: fixture.tenantId });
     expect(persisted.status).toBe(BookingStatus.DRAFT);

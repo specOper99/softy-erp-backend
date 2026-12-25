@@ -64,7 +64,7 @@ export class TenantAwareRepository<T extends { tenantId: string }> {
 
   private applyTenantScope<O extends FindManyOptions<T> | FindOneOptions<T>>(options: O): O {
     const tenantId = this.getTenantId();
-    const where = options.where || {};
+    const where = options.where ?? {};
 
     if (Array.isArray(where)) {
       return {
@@ -121,8 +121,22 @@ export class TenantAwareRepository<T extends { tenantId: string }> {
     }
   }
 
+  /**
+   * Find one including soft-deleted rows (admin includeDeleted / restore flows).
+   */
+  async findOneWithDeleted(options: FindOneOptions<T>): Promise<T | null> {
+    return this.repository.findOne(this.applyTenantScope({ ...options, withDeleted: true }));
+  }
+
+  /**
+   * Find many including soft-deleted rows.
+   */
+  async findWithDeleted(options?: FindManyOptions<T>): Promise<T[]> {
+    return this.repository.find(this.applyTenantScope({ ...options, withDeleted: true }));
+  }
+
   async find(options?: FindManyOptions<T>): Promise<T[]> {
-    return this.repository.find(this.applyTenantScope(options || {}));
+    return this.repository.find(this.applyTenantScope(options ?? {}));
   }
 
   async findOne(options: FindOneOptions<T>): Promise<T | null> {
@@ -153,8 +167,31 @@ export class TenantAwareRepository<T extends { tenantId: string }> {
     return this.repository.delete(scopedCriteria);
   }
 
+  /**
+   * Restore a soft-deleted entity within the current tenant.
+   * Requires a DeleteDateColumn on the entity metadata.
+   */
+  async restore(criteria: FindOptionsWhere<T>): Promise<UpdateResult> {
+    if (!this.canSoftRemove()) {
+      throw new InternalServerErrorException('common.soft_delete_unsupported');
+    }
+    const tenantId = this.getTenantId();
+    return this.repository.restore({ ...criteria, tenantId } as FindOptionsWhere<T>);
+  }
+
+  /**
+   * Soft-delete by criteria (sets deletedAt). Prefer softRemove(entity) when deletedBy must be set.
+   */
+  async softDelete(criteria: FindOptionsWhere<T>): Promise<UpdateResult> {
+    if (!this.canSoftRemove()) {
+      throw new InternalServerErrorException('common.soft_delete_unsupported');
+    }
+    const tenantId = this.getTenantId();
+    return this.repository.softDelete({ ...criteria, tenantId } as FindOptionsWhere<T>);
+  }
+
   async count(options?: FindManyOptions<T>): Promise<number> {
-    return this.repository.count(this.applyTenantScope(options || {}));
+    return this.repository.count(this.applyTenantScope(options ?? {}));
   }
 
   createQueryBuilder(alias: string) {
@@ -166,8 +203,7 @@ export class TenantAwareRepository<T extends { tenantId: string }> {
       return baseAndWhere(...parameters);
     };
 
-    queryBuilder.orWhere = (...parameters: Parameters<SelectQueryBuilder<T>['orWhere']>) => {
-      void parameters;
+    queryBuilder.orWhere = (..._parameters: Parameters<SelectQueryBuilder<T>['orWhere']>) => {
       throw new InternalServerErrorException(
         'Unsafe .orWhere() on tenant-scoped QueryBuilder. Use .andWhere(new Brackets((qb) => qb.where(...).orWhere(...))) to preserve tenant isolation.',
       );

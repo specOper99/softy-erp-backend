@@ -1,29 +1,13 @@
 import type { INestApplication } from '@nestjs/common';
-import { VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
 import { unpack } from 'msgpackr';
 import request from 'supertest';
-import { AppModule } from '../src/app.module';
+import { createE2eApp } from './utils/create-e2e-app';
 
 describe('MessagePack Negotiation (e2e)', () => {
   let app: INestApplication;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication();
-
-    // Match main.ts configuration
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-
-    await app.init();
+    app = await createE2eApp();
   });
 
   afterAll(async () => {
@@ -34,7 +18,7 @@ describe('MessagePack Negotiation (e2e)', () => {
     const response = await request(app.getHttpServer()).get('/api/v1/health/live').expect(200);
 
     expect(response.headers['content-type']).toMatch(/application\/json/);
-    expect(response.body).toHaveProperty('status');
+    expect(response.body.data).toEqual({ status: 'ok' });
   });
 
   it('/api/v1/health/live (GET) - should return MessagePack when requested', async () => {
@@ -52,7 +36,7 @@ describe('MessagePack Negotiation (e2e)', () => {
     expect(response.headers['content-type']).toMatch(/application\/x-msgpack/);
 
     const decodedBody = unpack(response.body);
-    expect(decodedBody).toHaveProperty('status');
+    expect(decodedBody.data).toEqual({ status: 'ok' });
   });
 
   it('/api/v1/health/live (GET) - should return JSON when explicitly requested', async () => {
@@ -62,6 +46,6 @@ describe('MessagePack Negotiation (e2e)', () => {
       .expect(200);
 
     expect(response.headers['content-type']).toMatch(/application\/json/);
-    expect(response.body).toHaveProperty('status');
+    expect(response.body.data).toEqual({ status: 'ok' });
   });
 });

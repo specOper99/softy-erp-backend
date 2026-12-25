@@ -9,7 +9,8 @@
  * 1. Client sends request with `X-Idempotency-Key` header
  * 2. Interceptor checks if key was processed before
  * 3. If processed: returns cached response
- * 4. If new: processes request, caches response, returns it
+ * 4. If another request with the key is still running: 409
+ * 5. If new: processes request, caches response, returns it
  *
  * @example
  * ```typescript
@@ -50,6 +51,9 @@ export const IDEMPOTENCY_HEADER = 'x-idempotency-key';
 /** Default TTL for idempotency cache (24 hours) */
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** Frees the key if the process dies while it handles the request. */
+const CLAIM_TTL_MS = 60_000;
+
 /** Maximum length for idempotency key */
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256;
 
@@ -71,7 +75,7 @@ export interface IdempotentConfig {
 /**
  * Decorator to mark a route as idempotent
  */
-export const Idempotent = (config: IdempotentConfig = {}) => SetMetadata(IDEMPOTENT_KEY, config);
+export const Idempotent = (config?: IdempotentConfig) => SetMetadata(IDEMPOTENT_KEY, config ?? {});
 
 /**
  * Structure of cached idempotency response
@@ -84,18 +88,6 @@ interface CachedResponse {
   /** Timestamp when response was cached */
   cachedAt: number;
 }
-
-/**
- * Processing status for in-flight requests
- */
-interface ProcessingStatus {
-  /** Request is currently being processed */
-  processing: true;
-  /** Timestamp when processing started */
-  startedAt: number;
-}
-
-type CacheEntry = CachedResponse | ProcessingStatus;
 
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
@@ -135,31 +127,20 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const cacheKey = this.buildCacheKey(idempotencyKey, config);
     const ttl = config.ttl || DEFAULT_IDEMPOTENCY_TTL_MS;
 
-    // Check if already processed or in-progress
-    const cached = await this.cacheUtils.get<CacheEntry>(cacheKey);
+    const cached = await this.cacheUtils.get<CachedResponse>(cacheKey);
+    if (cached) return this.replay(cached, idempotencyKey);
 
-    if (cached) {
-      if ('processing' in cached && cached.processing) {
-        // Another request with same key is in progress
-        // This prevents race conditions in concurrent duplicate requests
-        const processingTime = Date.now() - cached.startedAt;
-        if (processingTime < 30000) {
-          // Within 30 seconds, assume still processing
-          throw new ConflictException({
-            code: 'IDEMPOTENCY_KEY_IN_USE',
-            message: 'A request with this idempotency key is currently being processed',
-          });
-        }
-        // Stale processing marker - proceed (cleanup will happen)
-      } else if ('body' in cached) {
-        // Return cached response
-        this.logger.debug(`Returning cached response for idempotency key: ${idempotencyKey}`);
-        return of(cached.body);
-      }
+    // Counting is atomic in the store, so of requests that arrive together exactly one gets 1.
+    const claimKey = `${cacheKey}:claim`;
+    const claimed = (await this.cacheUtils.increment(claimKey, CLAIM_TTL_MS)) === 1;
+
+    // The first request may have finished between the two calls above.
+    const finished = await this.cacheUtils.get<CachedResponse>(cacheKey);
+    if (finished) {
+      if (claimed) await this.cacheUtils.del(claimKey);
+      return this.replay(finished, idempotencyKey);
     }
-
-    // Mark as processing
-    await this.cacheUtils.set(cacheKey, { processing: true, startedAt: Date.now() } as ProcessingStatus, 60000);
+    if (!claimed) throw new ConflictException('operations.request_processing');
 
     // Process the request. Cache writes run after the response is emitted —
     // we deliberately fire-and-forget the cache mutation so it cannot block
@@ -172,18 +153,24 @@ export class IdempotencyInterceptor implements NestInterceptor {
           body: response,
           cachedAt: Date.now(),
         };
+        // The claim goes last, so there is no moment at which a duplicate finds neither.
         this.cacheUtils
           .set(cacheKey, cachedResponse, ttl)
-          .then(() => this.logger.debug(`Cached response for idempotency key: ${idempotencyKey}`))
+          .then(() => this.cacheUtils.del(claimKey))
           .catch((err: unknown) => this.logger.warn(`Failed to cache idempotent response: ${toErrorMessage(err)}`));
       }),
       catchError((error: unknown) => {
         this.cacheUtils
-          .del(cacheKey)
-          .catch((err: unknown) => this.logger.warn(`Failed to clear idempotency marker: ${toErrorMessage(err)}`));
+          .del(claimKey)
+          .catch((err: unknown) => this.logger.warn(`Failed to clear idempotency claim: ${toErrorMessage(err)}`));
         return throwError(() => error);
       }),
     );
+  }
+
+  private replay(cached: CachedResponse, idempotencyKey: string): Observable<unknown> {
+    this.logger.debug(`Returning cached response for idempotency key: ${idempotencyKey}`);
+    return of(cached.body);
   }
 
   private extractIdempotencyKey(request: Request): string | null {

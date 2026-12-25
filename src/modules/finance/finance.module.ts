@@ -42,8 +42,12 @@ import { TransactionCategoryRepository } from './infrastructure/transaction-cate
 import { TransactionRepository } from './infrastructure/transaction.repository';
 import { VendorRepository } from './infrastructure/vendor.repository';
 import { WalletRepository } from './infrastructure/wallet.repository';
+import { BookingAmountPaidSyncAdapter } from '../bookings/application/booking-amount-paid-sync.adapter';
+import { BOOKING_AMOUNT_PAID_SYNC_PORT } from '../bookings/application/ports/booking-amount-paid-sync.port';
 import { CurrencyService } from './application/currency.service';
 import { FinanceService } from './application/finance.service';
+import { FINANCE_POSTING_PORT } from './application/ports/finance-posting.port';
+import { WALLET_PORT } from './application/ports/wallet.port';
 import { FinancialReportService } from './application/financial-report.service';
 import { InvoiceService } from './application/invoice.service';
 import { PurchaseInvoicesService } from './application/purchase-invoices.service';
@@ -59,6 +63,7 @@ import { MetricsModule } from '../metrics/metrics.module';
 import { PayoutConsistencyCron } from './infrastructure/payout-consistency.cron';
 import { BookingUpdatedHandler } from './infrastructure/booking-updated.handler';
 import { ReconciliationFailedHandler } from './infrastructure/financial-failure.handler';
+import { TransactionAuditHandler } from './infrastructure/transaction-audit.handler';
 import { BookingPriceChangedHandler } from './infrastructure/booking-price-changed.handler';
 import { PayoutRelayService } from './application/payout-relay.service';
 import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice-generation.consumer';
@@ -94,6 +99,9 @@ import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice
   ],
   providers: [
     FinanceService,
+    { provide: FINANCE_POSTING_PORT, useExisting: FinanceService },
+    BookingAmountPaidSyncAdapter,
+    { provide: BOOKING_AMOUNT_PAID_SYNC_PORT, useExisting: BookingAmountPaidSyncAdapter },
     CurrencyService,
     TransactionCategoriesService,
     InvoiceService,
@@ -107,6 +115,7 @@ import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice
     TransactionRepository,
     RecurringTransactionRepository,
     WalletService,
+    { provide: WALLET_PORT, useExisting: WalletService },
     WalletRepository,
     FinancialReportService,
     PayoutRelayService,
@@ -119,6 +128,7 @@ import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice
     BookingUpdatedHandler,
     ReconciliationFailedHandler,
     BookingPriceChangedHandler,
+    TransactionAuditHandler,
     OutboxInvoiceGenerationConsumer,
     {
       provide: OUTBOX_INVOICE_CONSUMER,
@@ -147,6 +157,7 @@ import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice
   ],
   exports: [
     FinanceService,
+    FINANCE_POSTING_PORT,
     CurrencyService,
     TransactionCategoriesService,
     InvoiceService,
@@ -158,12 +169,14 @@ import { OutboxInvoiceGenerationConsumer } from './infrastructure/outbox-invoice
     DepartmentBudgetRepository,
     TransactionRepository,
     WalletService,
+    WALLET_PORT,
     WalletRepository,
     FinancialReportService,
     PayoutRelayService,
     PayoutRepository,
     PurchaseInvoiceRepository,
     OUTBOX_INVOICE_CONSUMER,
+    BOOKING_AMOUNT_PAID_SYNC_PORT,
   ],
 })
 export class FinanceModule {}

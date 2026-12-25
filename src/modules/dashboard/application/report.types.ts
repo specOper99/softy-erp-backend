@@ -11,3 +11,9 @@ export interface RevenueByPackageRow {
   bookingCount: number;
   totalRevenue: number;
 }
+
+/** First and last day of a report, as calendar dates or ISO timestamps. */
+export interface ReportDates {
+  startDate: string;
+  endDate: string;
+}

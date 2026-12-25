@@ -189,6 +189,8 @@ CURSOR_SECRET=$(gen_or_override               "CURSOR_SECRET")
 PASSWORD_RESET_TOKEN_SECRET=$(gen_or_override "PASSWORD_RESET_TOKEN_SECRET")
 ENCRYPTION_KEY=$(gen_or_override              "ENCRYPTION_KEY")
 METRICS_TOKEN=$(gen_or_override               "METRICS_TOKEN" 128)
+# The web app needs the same value.
+BFF_SHARED_SECRET=$(gen_or_override           "BFF_SHARED_SECRET")
 
 JWT_ACCESS_EXPIRES_SECONDS=$(ask "JWT access token lifetime (seconds)" "900")
 JWT_REFRESH_EXPIRES_DAYS=$(ask   "JWT refresh token lifetime (days)"   "7")
@@ -234,6 +236,7 @@ section "Seeding (initial data)"
 SEED_ADMIN_PASSWORD=$(ask_secret "Admin seed password")
 SEED_STAFF_PASSWORD=$(ask_secret "Staff seed password")
 SEED_OPS_PASSWORD=$(ask_secret   "Ops seed password")
+SEED_PLATFORM_ADMIN_PASSWORD=$(ask_secret "Platform admin seed password")
 SEED_TENANT_NAME=$(ask  "Default tenant name"  "$COMPANY_NAME")
 SEED_TENANT_SLUG=$(ask  "Default tenant slug"  "default-org")
 SEED_EMAIL_DOMAIN=$(ask "Seed email domain"    "${COMPANY_URL#https://}")
@@ -295,6 +298,8 @@ wblank
 
 wcmt "🧭 Reverse Proxy (required behind nginx / ALB / K8s ingress)"
 wlit TRUST_PROXY true
+wcmt " Same value as in the web app, so the API sees each visitor's own IP address"
+w    BFF_SHARED_SECRET "$BFF_SHARED_SECRET"
 wblank
 
 wcmt "🗄️  Database"
@@ -364,6 +369,10 @@ wcmt "⚡ Redis"
 w REDIS_URL "$REDIS_URL"
 wblank
 
+wcmt "💸 Payroll payout gateway: disabled, or manual-bank (ops confirms each transfer). Never mock in production"
+wlit PAYOUT_GATEWAY disabled
+wblank
+
 wcmt "📊 Metrics (Prometheus)"
 wcmt " Requests must include: Authorization: Bearer <METRICS_TOKEN>"
 w    METRICS_TOKEN      "$METRICS_TOKEN"
@@ -417,6 +426,7 @@ wcmt "🧪 Seeding"
 w SEED_ADMIN_PASSWORD "$SEED_ADMIN_PASSWORD"
 w SEED_STAFF_PASSWORD "$SEED_STAFF_PASSWORD"
 w SEED_OPS_PASSWORD   "$SEED_OPS_PASSWORD"
+w SEED_PLATFORM_ADMIN_PASSWORD "$SEED_PLATFORM_ADMIN_PASSWORD"
 w SEED_TENANT_NAME    "$SEED_TENANT_NAME"
 w SEED_TENANT_SLUG    "$SEED_TENANT_SLUG"
 w SEED_EMAIL_DOMAIN   "$SEED_EMAIL_DOMAIN"

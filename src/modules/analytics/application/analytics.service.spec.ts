@@ -5,6 +5,7 @@ import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import type { Booking } from '../../bookings/domain/entities/booking.entity';
 import { BookingRepository } from '../../bookings/infrastructure/booking.repository';
+import { TenantsService } from '../../tenants/application/tenants.service';
 import { AnalyticsService } from './analytics.service';
 
 describe('AnalyticsService', () => {
@@ -29,6 +30,10 @@ describe('AnalyticsService', () => {
             get: jest.fn(),
             set: jest.fn(),
           },
+        },
+        {
+          provide: TenantsService,
+          useValue: { findOne: jest.fn().mockResolvedValue({ timezone: 'UTC' }) },
         },
       ],
     }).compile();

@@ -96,9 +96,9 @@ function parseDecoratorContext(decoratorLines: string[]): DecoratorContext {
 
   for (const match of merged.matchAll(useGuardsRegex)) {
     const args = match[1] ?? '';
-    for (const token of args.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    for (const token of args.matchAll(/\b([A-Za-z_]\w*)\b/g)) {
       const guardName = token[1];
-      if (guardName && guardName.endsWith('Guard')) {
+      if (guardName?.endsWith('Guard')) {
         guards.add(guardName);
       }
     }
@@ -117,7 +117,7 @@ function extractMethodName(signatureLine: string): string {
   const withoutModifiers = signatureLine
     .replace(/^(public|private|protected|readonly|static|async)\s+/g, '')
     .replace(/^(public|private|protected|readonly|static|async)\s+/g, '');
-  const match = withoutModifiers.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/);
+  const match = /^([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/.exec(withoutModifiers);
   return match?.[1] ?? 'unknownMethod';
 }
 
@@ -151,64 +151,87 @@ function hasGuardFromSet(guards: Set<string>, set: Set<string>): boolean {
   return false;
 }
 
+function isIgnorableControllerLine(trimmed: string): boolean {
+  return trimmed.length === 0 || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*');
+}
+
+function consumePendingDecorators(
+  pendingDecoratorLines: string[],
+  trimmed: string,
+  lineNumber: number,
+  state: {
+    classLine: number;
+    classDecorators: DecoratorContext;
+    methods: MethodEntry[];
+  },
+): string[] {
+  if (pendingDecoratorLines.length === 0) {
+    return pendingDecoratorLines;
+  }
+
+  // Keep collecting multi-line decorator argument blocks (@ApiOperation({ ... }))
+  if (decoratorStackOpen(pendingDecoratorLines)) {
+    return [...pendingDecoratorLines, trimmed];
+  }
+
+  if (/^export\s+class\s+\w+/.test(trimmed)) {
+    state.classDecorators = parseDecoratorContext(pendingDecoratorLines);
+    state.classLine = lineNumber;
+    return [];
+  }
+
+  if (isMethodSignatureLine(trimmed)) {
+    state.methods.push({
+      name: extractMethodName(trimmed),
+      line: lineNumber,
+      decorators: parseDecoratorContext(pendingDecoratorLines),
+    });
+    return [];
+  }
+
+  if (isIgnorableControllerLine(trimmed)) {
+    return pendingDecoratorLines;
+  }
+
+  return [];
+}
+
 function extractControllerMetadata(fileContent: string): {
   classLine: number;
   classDecorators: DecoratorContext;
   methods: MethodEntry[];
 } {
   const lines = fileContent.split('\n');
-  const methods: MethodEntry[] = [];
-  let classLine = 1;
-  let classDecorators: DecoratorContext = {
-    guards: new Set<string>(),
-    hasSkipTenant: false,
-    hasMutatingDecorator: false,
-    hasRoles: false,
-    hasHttpDecorator: false,
+  const state = {
+    classLine: 1,
+    classDecorators: {
+      guards: new Set<string>(),
+      hasSkipTenant: false,
+      hasMutatingDecorator: false,
+      hasRoles: false,
+      hasHttpDecorator: false,
+    } satisfies DecoratorContext,
+    methods: [] as MethodEntry[],
   };
 
   let pendingDecoratorLines: string[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? '';
-    const trimmed = line.trim();
+    const trimmed = (lines[i] ?? '').trim();
 
     if (trimmed.startsWith('@')) {
       pendingDecoratorLines.push(trimmed);
       continue;
     }
 
-    // Keep collecting multi-line decorator argument blocks (@ApiOperation({ ... }))
-    if (pendingDecoratorLines.length > 0 && decoratorStackOpen(pendingDecoratorLines)) {
-      pendingDecoratorLines.push(trimmed);
-      continue;
-    }
-
-    if (pendingDecoratorLines.length > 0 && /^export\s+class\s+\w+/.test(trimmed)) {
-      classDecorators = parseDecoratorContext(pendingDecoratorLines);
-      classLine = i + 1;
-      pendingDecoratorLines = [];
-      continue;
-    }
-
-    if (pendingDecoratorLines.length > 0 && isMethodSignatureLine(trimmed)) {
-      methods.push({
-        name: extractMethodName(trimmed),
-        line: i + 1,
-        decorators: parseDecoratorContext(pendingDecoratorLines),
-      });
-      pendingDecoratorLines = [];
-      continue;
-    }
-
-    if (trimmed.length === 0 || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
-      continue;
-    }
-
-    pendingDecoratorLines = [];
+    pendingDecoratorLines = consumePendingDecorators(pendingDecoratorLines, trimmed, i + 1, state);
   }
 
-  return { classLine, classDecorators, methods };
+  return {
+    classLine: state.classLine,
+    classDecorators: state.classDecorators,
+    methods: state.methods,
+  };
 }
 
 function collectFileAuthGuards(classDecorators: DecoratorContext, methods: MethodEntry[]): Set<string> {
@@ -354,6 +377,16 @@ function checkRolesGuardMissingRoles(
   return violations;
 }
 
+function isLocalServiceImportLine(line: string): boolean {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith('import ')) {
+    return false;
+  }
+  const fromMatch = /\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]/.exec(trimmed);
+  const importPath = fromMatch?.[1];
+  return Boolean(importPath?.includes('/services/'));
+}
+
 function checkUnguardedServiceOrchestrationRisk(
   relativePath: string,
   fileContent: string,
@@ -371,8 +404,7 @@ function checkUnguardedServiceOrchestrationRisk(
   const violations: Violation[] = [];
 
   lines.forEach((line, index) => {
-    const match = line.match(/^\s*import\s+.+\s+from\s+['"](\.{1,2}\/[^'"]*services\/[^'"]+)['"]/);
-    if (!match) {
+    if (!isLocalServiceImportLine(line)) {
       return;
     }
 
@@ -403,17 +435,21 @@ function sortViolations(violations: Violation[]): Violation[] {
 
 function buildReport(violations: Violation[], scannedControllerCount: number, mutatingEndpointCount: number): string {
   const lines: string[] = [];
-  lines.push('Authorization Contract Report');
-  lines.push('=============================');
-  lines.push(`Scanned controller files: ${scannedControllerCount}`);
-  lines.push(`Mutating endpoints detected: ${mutatingEndpointCount}`);
-  lines.push(`Violations: ${violations.length}`);
-  lines.push('');
+  lines.push(
+    'Authorization Contract Report',
+    '=============================',
+    `Scanned controller files: ${scannedControllerCount}`,
+    `Mutating endpoints detected: ${mutatingEndpointCount}`,
+    `Violations: ${violations.length}`,
+    '',
+  );
 
   for (const violation of violations) {
-    lines.push(`- ${violation.file}:${violation.line} [${violation.rule}]`);
-    lines.push(`  ${violation.message}`);
-    lines.push(`  ${violation.content}`);
+    lines.push(
+      `- ${violation.file}:${violation.line} [${violation.rule}]`,
+      `  ${violation.message}`,
+      `  ${violation.content}`,
+    );
   }
 
   return lines.join('\n');

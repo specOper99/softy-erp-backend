@@ -1,25 +1,28 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { HealthCheckError, HealthIndicator, HealthIndicatorResult } from '@nestjs/terminus';
-import * as net from 'net';
+import { HealthIndicatorResult, HealthIndicatorService } from '@nestjs/terminus';
+import * as net from 'node:net';
 import { toErrorMessage } from '../../../../common/utils/error.util';
 
 @Injectable()
-export class SmtpHealthIndicator extends HealthIndicator {
-  private host: string;
-  private port: number;
+export class SmtpHealthIndicator {
+  private readonly host: string;
+  private readonly port: number;
 
-  constructor(private readonly configService: ConfigService) {
-    super();
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly healthIndicatorService: HealthIndicatorService,
+  ) {
     this.host = this.configService.get<string>('SMTP_HOST') || 'localhost';
     this.port = this.configService.get<number>('SMTP_PORT') || 587;
   }
 
   async isHealthy(key: string): Promise<HealthIndicatorResult> {
+    const check = this.healthIndicatorService.check(key);
     const socket = new net.Socket();
     const timeout = 5000;
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
       const cleanup = () => {
         socket.removeAllListeners();
         socket.destroy();
@@ -29,33 +32,24 @@ export class SmtpHealthIndicator extends HealthIndicator {
 
       socket.once('connect', () => {
         cleanup();
-        resolve(this.getStatus(key, true, { host: this.host, port: this.port }));
+        resolve(check.up({ host: this.host, port: this.port }));
       });
 
       socket.once('timeout', () => {
         cleanup();
-        reject(
-          new HealthCheckError(`${key} check failed`, this.getStatus(key, false, { message: 'Connection timeout' })),
-        );
+        resolve(check.down({ message: 'Connection timeout' }));
       });
 
       socket.once('error', (error) => {
         cleanup();
-        reject(new HealthCheckError(`${key} check failed`, this.getStatus(key, false, { message: error.message })));
+        resolve(check.down({ message: error.message }));
       });
 
       try {
         socket.connect(this.port, this.host);
       } catch (error) {
         cleanup();
-        reject(
-          new HealthCheckError(
-            `${key} check failed`,
-            this.getStatus(key, false, {
-              message: toErrorMessage(error),
-            }),
-          ),
-        );
+        resolve(check.down({ message: toErrorMessage(error) }));
       }
     });
   }

@@ -1,6 +1,7 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { AuditPublisher } from '../../audit/application/audit.publisher';
+import { BadRequestException, ConflictException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
-import { DataSource, In } from 'typeorm';
+import { DataSource, EntityManager, In } from 'typeorm';
 import { AvailabilityCacheOwnerService } from '../../../common/cache/availability-cache-owner.service';
 import { BUSINESS_CONSTANTS } from '../../../common/constants/business.constants';
 import { OutboxEvent } from '../../../common/entities/outbox-event.entity';
@@ -11,7 +12,7 @@ import { CatalogService } from '../../catalog/application/catalog.service';
 import { Client } from '../../clients/domain/entities/client.entity';
 import { ClientCreatedEvent } from '../../clients/domain/events/client.events';
 import { ClientRepository } from '../../clients/infrastructure/client.repository';
-import { FinanceService } from '../../finance/application/finance.service';
+import { FINANCE_POSTING_PORT, type FinancePostingPort } from '../../finance/application/ports/finance-posting.port';
 import { Transaction } from '../../finance/domain/entities/transaction.entity';
 import { PaymentStatus } from '../../finance/domain/enums/payment-status.enum';
 import { TransactionType } from '../../finance/domain/enums/transaction-type.enum';
@@ -23,9 +24,29 @@ import { BookingCreatedEvent } from '../domain/events/booking-created.event';
 import { PaymentRecordedEvent } from '../domain/events/payment-recorded.event';
 import { BookingRepository } from '../infrastructure/booking.repository';
 import { ProcessingTypeRepository } from '../infrastructure/processing-type.repository';
-import { parseCanonicalBookingDateInput } from '../domain/utils/booking-date-policy.util';
 import { BookingPriceCalculator } from '../domain/utils/booking-price.calculator';
+import { parseBookingDate } from '../domain/utils/booking-schedule.helper';
 import { StaffConflictService } from './staff-conflict.service';
+
+type IntakePricing = ReturnType<typeof BookingPriceCalculator.calculate>;
+
+type IntakeClientSnapshot = {
+  id: string;
+  email: string;
+  name: string;
+  phone: string | undefined;
+  tags: string[];
+  createdAt: Date;
+  isNew: boolean;
+};
+
+type IntakeTxResult = {
+  client: IntakeClientSnapshot;
+  bookingId: string;
+  bookingCreatedAt: Date;
+  depositTransactionId: string | undefined;
+  depositTx: Transaction | undefined;
+};
 
 @Injectable()
 export class BookingIntakeService {
@@ -36,11 +57,12 @@ export class BookingIntakeService {
     _bookingRepository: BookingRepository,
     _clientRepository: ClientRepository,
     private readonly catalogService: CatalogService,
-    private readonly financeService: FinanceService,
+    @Inject(FINANCE_POSTING_PORT) private readonly financeService: FinancePostingPort,
     private readonly staffConflictService: StaffConflictService,
     private readonly eventBus: EventBus,
     private readonly processingTypeRepository: ProcessingTypeRepository,
     private readonly availabilityCacheOwner: AvailabilityCacheOwnerService,
+    private readonly auditPublisher: AuditPublisher,
   ) {}
 
   private validateProcessingTypeSelection(
@@ -60,34 +82,16 @@ export class BookingIntakeService {
     return validTypes;
   }
 
-  /**
-   * Performs the full booking intake in a single database transaction.
-   *
-   * All writes — client creation (if needed), booking creation, processing
-   * type attachment, and optional deposit recording — are committed or rolled
-   * back atomically. No partial state can remain in the database.
-   */
-  async intake(dto: BookingIntakeDto): Promise<BookingIntakeResponseDto> {
-    const tenantId = TenantContextService.getTenantIdOrThrow();
-
-    // ── Pre-validate outside the transaction (read-only checks) ──────────
-
-    // Enforce one-of: clientId (existing) OR name (new)
+  private validateIntakeClient(dto: BookingIntakeDto): void {
     if (!dto.client.clientId && !dto.client.name) {
       throw new BadRequestException('intake.client_required');
     }
     if (dto.client.clientId && dto.client.name) {
       throw new BadRequestException('intake.client_ambiguous');
     }
+  }
 
-    const pkg = await this.catalogService.findPackageById(dto.packageId);
-
-    const eventDate = parseCanonicalBookingDateInput(dto.eventDate);
-    const oneHourFromNow = new Date(Date.now() + BUSINESS_CONSTANTS.BOOKING.MIN_LEAD_TIME_MS);
-    if (eventDate < oneHourFromNow) {
-      throw new BadRequestException('booking.event_date_must_be_future');
-    }
-
+  private validateIntakeRates(dto: BookingIntakeDto): { taxRate: number; depositPercentage: number } {
     const taxRate = dto.taxRate ?? 0;
     if (taxRate < 0 || taxRate > BUSINESS_CONSTANTS.BOOKING.MAX_TAX_RATE_PERCENT) {
       throw new BadRequestException('booking.invalid_tax_rate');
@@ -98,304 +102,424 @@ export class BookingIntakeService {
       throw new BadRequestException('booking.invalid_deposit_percentage');
     }
 
-    if (dto.startTime && pkg.durationMinutes > 0 && !dto.skipAvailabilityCheck) {
-      const availability = await this.staffConflictService.checkPackageStaffAvailability({
-        packageId: dto.packageId,
-        eventDate,
-        startTime: dto.startTime,
-        durationMinutes: pkg.durationMinutes,
-      });
-      if (!availability.ok) {
-        throw new ConflictException({
-          code: 'booking.staff_conflict',
-          details: {
-            requiredStaffCount: availability.requiredStaffCount,
-            eligibleCount: availability.eligibleCount,
-            busyCount: availability.busyCount,
-            availableCount: availability.availableCount,
-          },
-        });
-      }
+    return { taxRate, depositPercentage };
+  }
+
+  private async assertIntakeAvailability(
+    dto: BookingIntakeDto,
+    eventDate: Date,
+    durationMinutes: number,
+  ): Promise<void> {
+    if (!dto.startTime || durationMinutes <= 0 || dto.skipAvailabilityCheck) {
+      return;
     }
 
-    // Add selected processing type prices to the base package price
-    let processingTypeTotal = 0;
-    let selectedProcessingTypes: ProcessingType[] = [];
-    if (dto.processingTypeIds && dto.processingTypeIds.length > 0) {
-      const uniqueProcessingTypeIds = Array.from(new Set(dto.processingTypeIds));
-      const processingTypesForPrice = await this.processingTypeRepository.find({
-        where: { id: In(uniqueProcessingTypeIds), tenantId },
-      });
-      selectedProcessingTypes = this.validateProcessingTypeSelection(
-        dto.processingTypeIds,
-        processingTypesForPrice,
-        dto.packageId,
-      );
-      processingTypeTotal = selectedProcessingTypes.reduce((sum, pt) => sum + Number(pt.price), 0);
-    }
-
-    const pricing = BookingPriceCalculator.calculate({
-      packagePrice: Number(pkg.price) + processingTypeTotal,
-      taxRate,
-      depositPercentage,
-      discountAmount: dto.discountAmount ?? 0,
+    const availability = await this.staffConflictService.checkPackageStaffAvailability({
+      packageId: dto.packageId,
+      eventDate,
+      startTime: dto.startTime,
+      durationMinutes,
     });
-
-    // ── Atomic transaction ────────────────────────────────────────────────
-
-    // These variables are set inside the transaction callback and read after it
-    // completes, allowing us to fire CQRS events outside the transaction.
-    let savedClientId = '';
-    let savedClientEmail = '';
-    let savedClientName = '';
-    let savedClientPhone: string | undefined;
-    let savedClientTags: string[] = [];
-    let savedClientCreatedAt!: Date;
-    let isNewClient = false;
-
-    let savedBookingId = '';
-    let savedBookingCreatedAt!: Date;
-
-    let depositTransactionId: string | undefined;
-    let depositTx: Transaction | undefined;
-
-    await this.dataSource.transaction(async (manager) => {
-      // ── Step 1: resolve or create client ──────────────────────────────
-
-      let client: Client;
-
-      if (dto.client.clientId) {
-        // Existing client — verify it belongs to this tenant
-        const found = await manager.findOne(Client, {
-          where: { id: dto.client.clientId, tenantId },
-        });
-        if (!found) {
-          throw new NotFoundException('intake.client_not_found');
-        }
-        client = found;
-        isNewClient = false;
-      } else {
-        // Create new client within the same transaction
-        client = manager.create(Client, {
-          tenantId,
-          name: dto.client.name!,
-          email: dto.client.email ?? undefined,
-          phone: dto.client.phone ?? undefined,
-          phone2: dto.client.phone2 ?? undefined,
-          notes: dto.client.clientNotes ?? undefined,
-          tags: [],
-        });
-        client = await manager.save(Client, client);
-        isNewClient = true;
-
-        await manager.save(OutboxEvent, {
-          aggregateId: client.id,
-          aggregateType: 'Client',
-          type: 'ClientCreatedEvent',
-          tenantId,
-          occurredAt: client.createdAt,
-          payload: {
-            clientId: client.id,
-            tenantId,
-            email: client.email ?? '',
-            firstName: (client.name ?? '').split(' ')[0] || client.name,
-            lastName: (client.name ?? '').split(' ').slice(1).join(' ') || '',
-            phone: client.phone,
-            tags: client.tags ?? [],
-            createdAt: client.createdAt,
-          },
-        });
-      }
-
-      savedClientId = client.id;
-      savedClientEmail = client.email ?? '';
-      savedClientName = client.name ?? '';
-      savedClientPhone = client.phone ?? undefined;
-      savedClientTags = client.tags ?? [];
-      savedClientCreatedAt = client.createdAt;
-
-      // ── Step 2: create booking ─────────────────────────────────────────
-
-      let booking = manager.create(Booking, {
-        tenantId,
-        clientId: client.id,
-        packageId: dto.packageId,
-        eventDate,
-        startTime: dto.startTime ?? undefined,
-        durationMinutes: pkg.durationMinutes,
-        notes: dto.notes ?? undefined,
-        locationLink: dto.locationLink ?? undefined,
-        subTotal: pricing.subTotal,
-        discountAmount: pricing.discountAmount,
-        taxRate: pricing.taxRate,
-        taxAmount: pricing.taxAmount,
-        totalPrice: pricing.totalPrice,
-        depositPercentage: pricing.depositPercentage,
-        depositAmount: pricing.depositAmount,
-        amountPaid: 0,
-        refundAmount: 0,
-        status: BookingStatus.DRAFT,
-        paymentStatus: PaymentStatus.UNPAID,
-      });
-
-      booking = await manager.save(Booking, booking);
-
-      // ── Step 3: attach processing types ───────────────────────────────
-
-      if (dto.processingTypeIds && dto.processingTypeIds.length > 0) {
-        booking.processingTypes = selectedProcessingTypes;
-        booking = await manager.save(Booking, booking);
-      } else {
-        booking.processingTypes = [];
-      }
-
-      savedBookingId = booking.id;
-      savedBookingCreatedAt = booking.createdAt;
-
-      await manager.save(OutboxEvent, {
-        aggregateId: booking.id,
-        aggregateType: 'Booking',
-        type: 'BookingCreatedEvent',
-        tenantId,
-        occurredAt: savedBookingCreatedAt,
-        payload: {
-          bookingId: booking.id,
-          tenantId,
-          clientId: savedClientId,
-          clientEmail: savedClientEmail,
-          clientName: savedClientName,
-          packageId: dto.packageId,
-          packageName: pkg.name,
-          totalPrice: pricing.totalPrice,
-          assignedUserId: null,
-          eventDate,
-          createdAt: savedBookingCreatedAt,
+    if (!availability.ok) {
+      throw new ConflictException({
+        code: 'booking.staff_conflict',
+        details: {
+          requiredStaffCount: availability.requiredStaffCount,
+          eligibleCount: availability.eligibleCount,
+          busyCount: availability.busyCount,
+          availableCount: availability.availableCount,
         },
       });
+    }
+  }
 
-      // ── Step 4: record deposit (optional) ─────────────────────────────
-
-      if (dto.deposit && dto.deposit.amount > 0) {
-        const depositTransaction = await this.financeService.createTransactionWithManager(manager, {
-          type: TransactionType.INCOME,
-          amount: dto.deposit.amount,
-          description: `Deposit for booking by ${client.name ?? 'Client'} — ${dto.deposit.paymentMethod}`,
-          bookingId: booking.id,
-          category: 'Booking Deposit',
-          transactionDate: dto.deposit.transactionDate ? new Date(dto.deposit.transactionDate) : new Date(),
-          paymentMethod: dto.deposit.paymentMethod,
-          ...(dto.deposit.reference ? { reference: dto.deposit.reference } : {}),
-        });
-
-        depositTransactionId = depositTransaction.id;
-        depositTx = depositTransaction;
-
-        // Update booking payment state within the same transaction
-        const newAmountPaid = MathUtils.add(0, dto.deposit.amount);
-        booking.amountPaid = newAmountPaid;
-        const newPaymentStatus = booking.derivePaymentStatus();
-
-        await manager.update(
-          Booking,
-          { id: booking.id, tenantId },
-          { amountPaid: newAmountPaid, paymentStatus: newPaymentStatus, updatedAt: new Date() },
-        );
-
-        await manager.save(OutboxEvent, {
-          aggregateId: booking.id,
-          aggregateType: 'Booking',
-          type: 'PaymentRecordedEvent',
-          tenantId,
-          occurredAt: new Date(),
-          payload: {
-            bookingId: booking.id,
-            tenantId,
-            clientEmail: savedClientEmail,
-            clientName: savedClientName,
-            eventDate,
-            amount: dto.deposit.amount,
-            paymentMethod: dto.deposit.paymentMethod,
-            reference: dto.deposit.reference ?? '',
-            totalPrice: pricing.totalPrice,
-            amountPaid: newAmountPaid,
-          },
-        });
-      }
-    });
-
-    // ── Fire CQRS events after transaction commits ────────────────────────
-    // Events are intentionally never published inside the transaction to keep
-    // the write path clean and avoid side-effects on rollback.
-
-    // Notify finance listeners after commit so they never see rolled-back data.
-    if (depositTx) {
-      await this.financeService.notifyTransactionCreated(depositTx);
+  private async resolveProcessingTypes(
+    dto: BookingIntakeDto,
+    tenantId: string,
+  ): Promise<{ selectedProcessingTypes: ProcessingType[]; processingTypeTotal: number }> {
+    const processingTypeIds = dto.processingTypeIds ?? [];
+    if (processingTypeIds.length === 0) {
+      return { selectedProcessingTypes: [], processingTypeTotal: 0 };
     }
 
-    if (isNewClient) {
+    const uniqueProcessingTypeIds = Array.from(new Set(processingTypeIds));
+    const processingTypesForPrice = await this.processingTypeRepository.find({
+      where: { id: In(uniqueProcessingTypeIds), tenantId },
+    });
+    const selectedProcessingTypes = this.validateProcessingTypeSelection(
+      processingTypeIds,
+      processingTypesForPrice,
+      dto.packageId,
+    );
+    const processingTypeTotal = selectedProcessingTypes.reduce(
+      (sum, pt) => MathUtils.add(sum, Number(pt.price) || 0),
+      0,
+    );
+    return { selectedProcessingTypes, processingTypeTotal };
+  }
+
+  private async resolveOrCreateClient(
+    manager: EntityManager,
+    dto: BookingIntakeDto,
+    tenantId: string,
+  ): Promise<{ client: Client; isNew: boolean }> {
+    if (dto.client.clientId) {
+      const found = await manager.findOne(Client, {
+        where: { id: dto.client.clientId, tenantId },
+      });
+      if (!found) {
+        throw new NotFoundException('intake.client_not_found');
+      }
+      return { client: found, isNew: false };
+    }
+
+    let client = manager.create(Client, {
+      tenantId,
+      name: dto.client.name!,
+      email: dto.client.email ?? undefined,
+      phone: dto.client.phone ?? undefined,
+      phone2: dto.client.phone2 ?? undefined,
+      notes: dto.client.clientNotes ?? undefined,
+      tags: [],
+    });
+    client = await manager.save(Client, client);
+
+    await manager.save(OutboxEvent, {
+      aggregateId: client.id,
+      aggregateType: 'Client',
+      type: 'ClientCreatedEvent',
+      tenantId,
+      occurredAt: client.createdAt,
+      payload: {
+        clientId: client.id,
+        tenantId,
+        email: client.email ?? '',
+        firstName: (client.name ?? '').split(' ')[0] || client.name,
+        lastName: (client.name ?? '').split(' ').slice(1).join(' ') || '',
+        phone: client.phone,
+        tags: client.tags ?? [],
+        createdAt: client.createdAt,
+      },
+    });
+
+    return { client, isNew: true };
+  }
+
+  private async createBookingInTx(
+    manager: EntityManager,
+    params: {
+      tenantId: string;
+      dto: BookingIntakeDto;
+      client: Client;
+      eventDate: Date;
+      durationMinutes: number;
+      pricing: IntakePricing;
+      selectedProcessingTypes: ProcessingType[];
+      packageName: string;
+    },
+  ): Promise<Booking> {
+    const { tenantId, dto, client, eventDate, durationMinutes, pricing, selectedProcessingTypes, packageName } = params;
+
+    let booking = manager.create(Booking, {
+      tenantId,
+      clientId: client.id,
+      packageId: dto.packageId,
+      eventDate,
+      startTime: dto.startTime ?? undefined,
+      durationMinutes,
+      notes: dto.notes ?? undefined,
+      locationLink: dto.locationLink ?? undefined,
+      subTotal: pricing.subTotal,
+      discountAmount: pricing.discountAmount,
+      taxRate: pricing.taxRate,
+      taxAmount: pricing.taxAmount,
+      totalPrice: pricing.totalPrice,
+      depositPercentage: pricing.depositPercentage,
+      depositAmount: pricing.depositAmount,
+      amountPaid: 0,
+      refundAmount: 0,
+      status: BookingStatus.DRAFT,
+      paymentStatus: PaymentStatus.UNPAID,
+    });
+
+    booking = await manager.save(Booking, booking);
+
+    if ((dto.processingTypeIds?.length ?? 0) > 0) {
+      booking.processingTypes = selectedProcessingTypes;
+      booking = await manager.save(Booking, booking);
+    } else {
+      booking.processingTypes = [];
+    }
+
+    await manager.save(OutboxEvent, {
+      aggregateId: booking.id,
+      aggregateType: 'Booking',
+      type: 'BookingCreatedEvent',
+      tenantId,
+      occurredAt: booking.createdAt,
+      payload: {
+        bookingId: booking.id,
+        tenantId,
+        clientId: client.id,
+        clientEmail: client.email ?? '',
+        clientName: client.name ?? '',
+        packageId: dto.packageId,
+        packageName,
+        totalPrice: pricing.totalPrice,
+        assignedUserId: null,
+        eventDate,
+        createdAt: booking.createdAt,
+      },
+    });
+
+    return booking;
+  }
+
+  private async recordOptionalDepositInTx(
+    manager: EntityManager,
+    params: {
+      tenantId: string;
+      dto: BookingIntakeDto;
+      booking: Booking;
+      client: Client;
+      eventDate: Date;
+      pricing: IntakePricing;
+    },
+  ): Promise<{ depositTransactionId: string | undefined; depositTx: Transaction | undefined }> {
+    const deposit = params.dto.deposit;
+    if (deposit == null || deposit.amount <= 0) {
+      return { depositTransactionId: undefined, depositTx: undefined };
+    }
+
+    const { tenantId, booking, client, eventDate, pricing } = params;
+    const depositTransaction = await this.financeService.createTransactionWithManager(manager, {
+      type: TransactionType.INCOME,
+      amount: deposit.amount,
+      description: `Deposit for booking by ${client.name ?? 'Client'} — ${deposit.paymentMethod}`,
+      bookingId: booking.id,
+      category: 'Booking Deposit',
+      transactionDate: deposit.transactionDate ? new Date(deposit.transactionDate) : new Date(),
+      paymentMethod: deposit.paymentMethod,
+      ...(deposit.reference ? { reference: deposit.reference } : {}),
+    });
+
+    const newAmountPaid = MathUtils.add(0, deposit.amount);
+    booking.amountPaid = newAmountPaid;
+    const newPaymentStatus = booking.derivePaymentStatus();
+
+    await manager.update(
+      Booking,
+      { id: booking.id, tenantId },
+      { amountPaid: newAmountPaid, paymentStatus: newPaymentStatus, updatedAt: new Date() },
+    );
+
+    await manager.save(OutboxEvent, {
+      aggregateId: booking.id,
+      aggregateType: 'Booking',
+      type: 'PaymentRecordedEvent',
+      tenantId,
+      occurredAt: new Date(),
+      payload: {
+        bookingId: booking.id,
+        tenantId,
+        clientEmail: client.email ?? '',
+        clientName: client.name ?? '',
+        eventDate,
+        amount: deposit.amount,
+        paymentMethod: deposit.paymentMethod,
+        reference: deposit.reference ?? '',
+        totalPrice: pricing.totalPrice,
+        amountPaid: newAmountPaid,
+      },
+    });
+
+    return { depositTransactionId: depositTransaction.id, depositTx: depositTransaction };
+  }
+
+  private publishPostCommitEvents(params: {
+    tenantId: string;
+    dto: BookingIntakeDto;
+    result: IntakeTxResult;
+    packageName: string;
+    eventDate: Date;
+    pricing: IntakePricing;
+  }): void {
+    const { tenantId, dto, result, packageName, eventDate, pricing } = params;
+    const { client } = result;
+
+    if (client.isNew) {
       this.eventBus.publish(
         new ClientCreatedEvent(
-          savedClientId,
+          client.id,
           tenantId,
-          savedClientEmail,
-          savedClientName.split(' ')[0] || savedClientName,
-          savedClientName.split(' ').slice(1).join(' ') || '',
-          savedClientPhone,
-          savedClientTags,
-          savedClientCreatedAt,
+          client.email,
+          client.name.split(' ')[0] || client.name,
+          client.name.split(' ').slice(1).join(' ') || '',
+          client.phone,
+          client.tags,
+          client.createdAt,
         ),
       );
     }
 
     this.eventBus.publish(
       new BookingCreatedEvent(
-        savedBookingId,
+        result.bookingId,
         tenantId,
-        savedClientId,
-        savedClientEmail,
-        savedClientName,
+        client.id,
+        client.email,
+        client.name,
         dto.packageId,
-        pkg.name,
+        packageName,
         pricing.totalPrice,
         null,
         eventDate,
-        savedBookingCreatedAt,
+        result.bookingCreatedAt,
       ),
     );
 
-    if (dto.deposit && dto.deposit.amount > 0) {
+    const depositForEvent = dto.deposit;
+    if (depositForEvent != null && depositForEvent.amount > 0) {
       this.eventBus.publish(
         new PaymentRecordedEvent(
-          savedBookingId,
+          result.bookingId,
           tenantId,
-          savedClientEmail,
-          savedClientName,
+          client.email,
+          client.name,
           eventDate,
-          dto.deposit.amount,
-          dto.deposit.paymentMethod,
-          dto.deposit.reference ?? '',
+          depositForEvent.amount,
+          depositForEvent.paymentMethod,
+          depositForEvent.reference ?? '',
           pricing.totalPrice,
-          dto.deposit.amount,
+          depositForEvent.amount,
         ),
       );
     }
+  }
 
-    // Invalidate availability cache so the newly-created booking is reflected immediately
+  private async invalidateAvailabilityAfterIntake(
+    tenantId: string,
+    packageId: string,
+    eventDate: Date,
+    bookingId: string,
+    clientId: string,
+  ): Promise<void> {
     try {
       const eventDateStr = eventDate.toISOString().split('T')[0];
       if (eventDateStr) {
-        await this.availabilityCacheOwner.delAvailability(tenantId, dto.packageId, eventDateStr);
+        await this.availabilityCacheOwner.delAvailability(tenantId, packageId, eventDateStr);
       }
-      this.logger.debug(`[BookingIntake] Booking ${savedBookingId} created for client ${savedClientId}`);
+      this.logger.debug(`[BookingIntake] Booking ${bookingId} created for client ${clientId}`);
     } catch (err) {
       const message = toErrorMessage(err);
       this.logger.warn(`[BookingIntake] Post-commit cache invalidation failed: ${message}`);
     }
+  }
+
+  /**
+   * Performs the full booking intake in a single database transaction.
+   *
+   * All writes — client creation (if needed), booking creation, processing
+   * type attachment, and optional deposit recording — are committed or rolled
+   * back atomically. No partial state can remain in the database.
+   */
+  async intake(dto: BookingIntakeDto): Promise<BookingIntakeResponseDto> {
+    const tenantId = TenantContextService.getTenantIdOrThrow();
+
+    this.validateIntakeClient(dto);
+
+    const pkg = await this.catalogService.findPackageById(dto.packageId);
+
+    const eventDate = await parseBookingDate(this.dataSource.manager, tenantId, dto.eventDate);
+    const oneHourFromNow = new Date(Date.now() + BUSINESS_CONSTANTS.BOOKING.MIN_LEAD_TIME_MS);
+    if (eventDate < oneHourFromNow) {
+      throw new BadRequestException('booking.event_date_must_be_future');
+    }
+
+    const { taxRate, depositPercentage } = this.validateIntakeRates(dto);
+    await this.assertIntakeAvailability(dto, eventDate, pkg.durationMinutes);
+
+    const { selectedProcessingTypes, processingTypeTotal } = await this.resolveProcessingTypes(dto, tenantId);
+
+    const pricing = BookingPriceCalculator.calculate({
+      packagePrice: MathUtils.add(Number(pkg.price), processingTypeTotal),
+      taxRate,
+      depositPercentage,
+      discountAmount: dto.discountAmount ?? 0,
+    });
+    if (dto.deposit && dto.deposit.amount > pricing.totalPrice) {
+      throw new BadRequestException('booking.payment_exceeds_balance_due');
+    }
+
+    const result = await this.dataSource.transaction(async (manager): Promise<IntakeTxResult> => {
+      const { client, isNew } = await this.resolveOrCreateClient(manager, dto, tenantId);
+      const booking = await this.createBookingInTx(manager, {
+        tenantId,
+        dto,
+        client,
+        eventDate,
+        durationMinutes: pkg.durationMinutes,
+        pricing,
+        selectedProcessingTypes,
+        packageName: pkg.name,
+      });
+      const deposit = await this.recordOptionalDepositInTx(manager, {
+        tenantId,
+        dto,
+        booking,
+        client,
+        eventDate,
+        pricing,
+      });
+
+      return {
+        client: {
+          id: client.id,
+          email: client.email ?? '',
+          name: client.name ?? '',
+          phone: client.phone ?? undefined,
+          tags: client.tags ?? [],
+          createdAt: client.createdAt,
+          isNew,
+        },
+        bookingId: booking.id,
+        bookingCreatedAt: booking.createdAt,
+        depositTransactionId: deposit.depositTransactionId,
+        depositTx: deposit.depositTx,
+      };
+    });
+
+    await this.auditPublisher.log({
+      action: 'CREATE',
+      entityName: 'Booking',
+      entityId: result.bookingId,
+      newValues: { eventDate, totalPrice: pricing.totalPrice },
+    });
+    if (result.depositTx) {
+      await this.financeService.notifyTransactionCreated(result.depositTx);
+    }
+
+    this.publishPostCommitEvents({
+      tenantId,
+      dto,
+      result,
+      packageName: pkg.name,
+      eventDate,
+      pricing,
+    });
+
+    await this.invalidateAvailabilityAfterIntake(
+      tenantId,
+      dto.packageId,
+      eventDate,
+      result.bookingId,
+      result.client.id,
+    );
 
     return {
-      clientId: savedClientId,
-      bookingId: savedBookingId,
-      depositTransactionId,
+      clientId: result.client.id,
+      bookingId: result.bookingId,
+      depositTransactionId: result.depositTransactionId,
     };
   }
 }

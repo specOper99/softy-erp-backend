@@ -16,19 +16,19 @@ import { AuditService } from '../../../src/modules/audit/application/audit.servi
 import { Booking } from '../../../src/modules/bookings/domain/entities/booking.entity';
 import { Client } from '../../../src/modules/clients/domain/entities/client.entity';
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
+import { ProcessingTypeRepository } from '../../../src/modules/bookings/infrastructure/processing-type.repository';
 import { BookingRepository } from '../../../src/modules/bookings/infrastructure/booking.repository';
 import { BookingStateMachineService } from '../../../src/modules/bookings/application/booking-state-machine.service';
+import { BookingsPricingService } from '../../../src/modules/bookings/application/bookings-pricing.service';
 import { BookingsService } from '../../../src/modules/bookings/application/bookings.service';
 import { StaffConflictService } from '../../../src/modules/bookings/application/staff-conflict.service';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
 import { CatalogService } from '../../../src/modules/catalog/application/catalog.service';
 import { DashboardGateway } from '../../../src/modules/dashboard/api/dashboard.gateway';
-import { Transaction } from '../../../src/modules/finance/domain/entities/transaction.entity';
 import { FinanceService } from '../../../src/modules/finance/application/finance.service';
-
-void globalThis.fetch;
-
-void globalThis.fetch;
+import { createTestDataSource } from '../../utils/create-test-datasource';
+import { resetDatabase } from '../../utils/reset-database';
 
 describe('BookingsService Integration Tests', () => {
   let module: TestingModule;
@@ -47,14 +47,7 @@ describe('BookingsService Integration Tests', () => {
   };
 
   beforeAll(async () => {
-    const dbConfig = globalThis.__DB_CONFIG__!;
-    dataSource = new DataSource({
-      ...dbConfig,
-      type: 'postgres',
-      entities: ['src/**/*.entity.ts'],
-      synchronize: false,
-    });
-    await dataSource.initialize();
+    dataSource = await createTestDataSource().initialize();
 
     bookingRepository = dataSource.getRepository(Booking);
     clientRepository = dataSource.getRepository(Client);
@@ -67,6 +60,11 @@ describe('BookingsService Integration Tests', () => {
         {
           provide: BookingRepository,
           useValue: new BookingRepository(bookingRepository),
+        },
+        BookingsPricingService,
+        {
+          provide: ProcessingTypeRepository,
+          useValue: new ProcessingTypeRepository(dataSource.getRepository(ProcessingType)),
         },
         {
           provide: getRepositoryToken(Client),
@@ -178,14 +176,11 @@ describe('BookingsService Integration Tests', () => {
 
   afterAll(async () => {
     await module?.close();
+    await dataSource?.destroy();
   });
 
   beforeEach(async () => {
-    // Clean up before each test
-    await bookingRepository.createQueryBuilder().delete().execute();
-    await packageRepository.createQueryBuilder().delete().execute();
-    await clientRepository.createQueryBuilder().delete().execute();
-    await dataSource.getRepository(Transaction).createQueryBuilder().delete().execute();
+    await resetDatabase(dataSource, [tenant1]);
 
     // Mock tenant context
     jest.spyOn(TenantContextService, 'getTenantId').mockReturnValue(tenant1);
@@ -284,6 +279,7 @@ describe('BookingsService Integration Tests', () => {
         eventDate: getFutureDate(45),
         totalPrice: 10000,
         subTotal: 10000,
+        discountAmount: 0,
         taxRate: 0,
         taxAmount: 0,
         depositPercentage: 0,

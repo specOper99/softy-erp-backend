@@ -1,14 +1,1 @@
-// Enums for transaction types
-export enum TransactionType {
-  INCOME = 'INCOME',
-  EXPENSE = 'EXPENSE',
-  PAYROLL = 'PAYROLL',
-  REFUND = 'REFUND',
-}
-
-export enum ReferenceType {
-  BOOKING = 'BOOKING',
-  TASK = 'TASK',
-  PAYROLL = 'PAYROLL',
-  OTHER = 'OTHER',
-}
+export { TransactionType, ReferenceType } from '@softy/domain-types';

@@ -13,6 +13,9 @@ import { OutboxModule } from '../../common/outbox/outbox.module';
 import { areBackgroundJobsEnabled } from '../../common/queue/background-jobs.runtime';
 import { TenantAwareRepository } from '../../common/repositories/tenant-aware.repository';
 import { parseEnvInt } from '../../common/utils/env-int.util';
+import { NotificationsModule } from '../notifications/notifications.module';
+import { Tenant } from '../tenants/domain/entities/tenant.entity';
+import { UsersModule } from '../users/users.module';
 import { EmailTemplatesController } from './api/email-templates.controller';
 import { EmailTemplatesService } from './application/email-templates.service';
 import { MailQueueService } from './application/mail-queue.service';
@@ -20,8 +23,8 @@ import { MailSenderService } from './application/mail-sender.service';
 import { MailService } from './application/mail.service';
 import { MailTemplateService } from './application/mail-template.service';
 import { EMAIL_QUEUE } from './application/mail.types';
-import { EmailTemplate } from './domain/entities';
 import { BookingCancelledHandler } from './infrastructure/booking-cancelled.handler';
+import { EmailTemplate } from './infrastructure/persistence/email-template.entity';
 import { BookingConfirmedMailHandler } from './infrastructure/booking-confirmed.handler';
 import { BookingRescheduledHandler } from './infrastructure/booking-rescheduled.handler';
 import { EmailProcessor } from './infrastructure/email.processor';
@@ -82,8 +85,11 @@ export const createMailerOptions = (configService: ConfigService): MailerOptions
     CqrsModule,
     // Cycle: Common → Outbox → Mail → Common
     forwardRef(() => CommonModule),
-    TypeOrmModule.forFeature([EmailTemplate]),
+    TypeOrmModule.forFeature([EmailTemplate, Tenant]),
     forwardRef(() => OutboxModule),
+    // Staff email preferences
+    UsersModule,
+    NotificationsModule,
   ],
   controllers: [EmailTemplatesController],
   providers: [

@@ -10,27 +10,15 @@ const FREQUENCY_MAP: Record<RecurringFrequency, { freq: Frequency; intervalMulti
   [RecurringFrequency.YEARLY]: { freq: RRule.YEARLY, intervalMultiplier: 1 },
 };
 
-export function toRruleString(frequency: RecurringFrequency, interval: number, dtstart: Date): string {
+/**
+ * RFC 5545 mirror of a rule's frequency and interval, stored for interchange only. Due dates come from
+ * `nextOccurrence`: rrule skips months without the start day, while rules here clamp to the month end.
+ */
+export function toRruleString(frequency: RecurringFrequency, interval: number, startDate: string): string {
   const mapping = FREQUENCY_MAP[frequency];
   return new RRule({
     freq: mapping.freq,
     interval: interval * mapping.intervalMultiplier,
-    dtstart,
+    dtstart: new Date(`${startDate}T00:00:00Z`),
   }).toString();
-}
-
-/**
- * Compute the next occurrence after `current` from an RRULE string.
- *
- * Returns null when the rule has no further occurrences (e.g. UNTIL exhausted).
- *
- * Note: rrule's month-end semantics differ from the legacy
- * `RecurringTransaction.calculateNextRunDate()` implementation. For example,
- * starting on Jan 31 with monthly frequency, rrule yields Feb 28/29 while the
- * legacy `setMonth` path lands on Mar 3. Callers cutting over to this helper
- * must run a parallel-shadow window before flipping production behaviour.
- */
-export function nextDateFromRrule(rruleString: string, current: Date): Date | null {
-  const rule = RRule.fromString(rruleString);
-  return rule.after(current, false);
 }

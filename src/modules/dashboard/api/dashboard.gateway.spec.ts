@@ -145,8 +145,15 @@ describe('DashboardGateway', () => {
   });
 
   it('should handle disconnection', () => {
-    gateway.handleDisconnect({} as unknown as Socket);
-    // Expect nothing to happen essentially as it is empty
+    const leave = jest.fn().mockResolvedValue(undefined);
+    const client = {
+      data: { tenantId: 'tenant-disconnect' },
+      leave,
+    } as unknown as Socket;
+
+    gateway.handleDisconnect(client);
+
+    expect(leave).toHaveBeenCalledWith('tenant:tenant-disconnect');
   });
 
   it('broadcastMetricsUpdate() emits only to tenant room', () => {

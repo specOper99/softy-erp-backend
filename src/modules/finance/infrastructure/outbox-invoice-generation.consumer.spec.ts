@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { OutboxInvoiceGenerationConsumer, CONSUMER_NAME } from './outbox-invoice-generation.consumer';
 import type { OutboxEventEnvelope } from '../../../common/events/outbox-envelope';
 
@@ -49,6 +50,14 @@ describe('OutboxInvoiceGenerationConsumer', () => {
     await consumer.process(envelope);
 
     expect(invoiceService.createInvoice).toHaveBeenCalledWith('booking-1');
+    expect(consumerInbox.recordProcessed).toHaveBeenCalledWith(CONSUMER_NAME, 'evt-1', expect.anything());
+  });
+
+  it('marks the event processed when the booking is no longer confirmed', async () => {
+    invoiceService.createInvoice.mockRejectedValue(new ConflictException('invoice.booking_not_confirmed'));
+
+    await consumer.process(envelope);
+
     expect(consumerInbox.recordProcessed).toHaveBeenCalledWith(CONSUMER_NAME, 'evt-1', expect.anything());
   });
 

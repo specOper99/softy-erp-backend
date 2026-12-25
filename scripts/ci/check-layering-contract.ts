@@ -83,7 +83,11 @@ function getAllFiles(dirPath: string, files: string[] = []): string[] {
 }
 
 function isControllerFile(relativePath: string): boolean {
-  return /^src\/modules\/.*\/controllers\/.*\.ts$/.test(relativePath);
+  // Controllers live under controllers/ or api/ (module API boundary).
+  return (
+    /^src\/modules\/.*\/controllers\/.*\.controller\.ts$/.test(relativePath) ||
+    /^src\/modules\/.*\/api\/.*\.controller\.ts$/.test(relativePath)
+  );
 }
 
 function shouldScanFile(relativePath: string): boolean {
@@ -150,16 +154,20 @@ function sortViolations(violations: Violation[]): Violation[] {
 
 function buildReport(violations: Violation[], scannedControllerCount: number): string {
   const lines: string[] = [];
-  lines.push('Layering Contract Report');
-  lines.push('========================');
-  lines.push(`Scanned controller files: ${scannedControllerCount}`);
-  lines.push(`Violations: ${violations.length}`);
-  lines.push('');
+  lines.push(
+    'Layering Contract Report',
+    '========================',
+    `Scanned controller files: ${scannedControllerCount}`,
+    `Violations: ${violations.length}`,
+    '',
+  );
 
   for (const violation of violations) {
-    lines.push(`- ${violation.file}:${violation.line} [${violation.rule}]`);
-    lines.push(`  ${violation.message}`);
-    lines.push(`  ${violation.content}`);
+    lines.push(
+      `- ${violation.file}:${violation.line} [${violation.rule}]`,
+      `  ${violation.message}`,
+      `  ${violation.content}`,
+    );
   }
 
   return lines.join('\n');

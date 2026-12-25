@@ -5,5 +5,12 @@
   "invalid_user_id_format": "Format d'identifiant utilisateur invalide",
   "invalid_file_path": "Chemin de fichier invalide",
   "invalid_request_type": "Type de demande invalide",
-  "consent_grant_required": "L'utilisateur doit accorder son consentement {type} pour continuer"
+  "consent_grant_required": "L'utilisateur doit accorder son consentement {type} pour continuer",
+  "invalid_transition": "Impossible de faire passer la demande de confidentialité de {from} à {to}",
+  "admin_required": "Rôle administrateur requis pour cette action de confidentialité",
+  "export_not_ready": "L'export n'est pas prêt à être téléchargé",
+  "export_expired": "Le lien de téléchargement de l'export a expiré",
+  "export_too_large": "L'export dépasse la taille maximale autorisée",
+  "legal_hold_blocks_deletion": "Une conservation légale empêche la suppression de cette demande",
+  "self_approval_forbidden": "Un autre administrateur doit approuver votre propre demande"
 }

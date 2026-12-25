@@ -6,7 +6,10 @@ import { CombinedPaginationDto } from '../../../../common/dto/combined-paginatio
 export class PackageFilterDto extends CombinedPaginationDto {
   @ApiPropertyOptional({ description: 'Filter by active status' })
   @IsOptional()
-  @Transform(({ value }) => value === 'true' || value === true)
+  // Read from the raw query: implicit conversion has already turned the text "false" into true in `value`.
+  @Transform(({ obj, key }: { obj: Record<string, unknown>; key: string }) =>
+    obj[key] === undefined ? undefined : obj[key] === 'true' || obj[key] === true,
+  )
   @IsBoolean()
   isActive?: boolean;
 

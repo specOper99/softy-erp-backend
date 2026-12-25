@@ -16,5 +16,8 @@
   "category_has_children": "Impossible de supprimer une catégorie comportant des sous-catégories",
   "invoice_not_found": "Facture avec l'ID {id} non trouvée",
   "transaction_not_found": "Transaction avec l'ID {id} non trouvée",
-  "recurring_not_found": "Transaction récurrente non trouvée"
+  "recurring_not_found": "Transaction récurrente non trouvée",
+  "booking_payment_requires_booking_endpoint": "Enregistrez les paiements et remboursements d'une réservation depuis la réservation, et non comme transaction manuelle",
+  "payout_already_processed": "Ce versement a déjà été traité. Actualisez la page pour voir son statut actuel",
+  "void_on_cancelled_booking": "Cette réservation a été annulée et ses paiements ont déjà été contrepassés : cette écriture ne peut plus être annulée"
 }

@@ -1,3 +1,4 @@
+import { CurrentUserDto } from '../api/dto/current-user.dto';
 import {
   BadRequestException,
   ConflictException,
@@ -21,9 +22,10 @@ import { TenantsService } from '../../tenants/application/tenants.service';
 import { User } from '../../users/domain/entities/user.entity';
 import { Role } from '../../users/domain/enums/role.enum';
 import { UsersService } from '../../users/application/users.service';
-import { AuthResponseDto, LoginDto, MfaResponseDto, RegisterDto, TokensDto } from '../api/dto';
+import { createStudioSlug } from '../../tenants/domain/studio-slug';
+import { AuthResponseDto, LoginDto, MfaProofDto, MfaResponseDto, RegisterDto, TokensDto } from '../api/dto';
 import { EmailVerificationToken } from '../domain/entities/email-verification-token.entity';
-import { RefreshToken } from '../domain/entities/refresh-token.entity';
+import type { RefreshToken } from '../domain/entities/refresh-token.entity';
 import { AccountLockoutService } from './account-lockout.service';
 import { MfaTokenService } from './mfa-token.service';
 import { MfaService } from './mfa.service';
@@ -31,9 +33,6 @@ import { PasswordService } from './password.service';
 import { SessionService } from './session.service';
 import { TokenBlacklistService } from './token-blacklist.service';
 import { RequestContext, TokenPayload, TokenService } from './token.service';
-
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-const REMEMBER_ME_TOKEN_LIFETIME_MARGIN_MS = 12 * 60 * 60 * 1000;
 
 /**
  * Prometheus counter for background job failures in the auth service.
@@ -86,10 +85,7 @@ export class AuthService {
   }
 
   async register(registerDto: RegisterDto, context?: RequestContext): Promise<AuthResponseDto> {
-    const slug = registerDto.companyName
-      .toLowerCase()
-      .replaceAll(/[^a-z0-9]+/g, '-')
-      .replaceAll(/(^-)|(-$)/g, '');
+    const slug = createStudioSlug(registerDto.companyName);
 
     // Check for existing user before starting transaction (better performance)
     const existingUser = await this.usersService.findByEmailGlobal(registerDto.email);
@@ -97,13 +93,15 @@ export class AuthService {
       throw new ConflictException('auth.email_already_registered');
     }
 
+    let committedUser: User;
     try {
-      const user = await this.dataSource.transaction(async (manager) => {
+      committedUser = await this.dataSource.transaction(async (manager) => {
         let tenant;
         try {
           tenant = await this.tenantsService.createWithManager(manager, {
             name: registerDto.companyName,
             slug,
+            timezone: registerDto.timezone ?? undefined,
           });
         } catch (error: unknown) {
           if (isPostgresUniqueViolation(error)) {
@@ -112,26 +110,25 @@ export class AuthService {
           throw error;
         }
 
-        const user = await this.usersService.createWithManager(manager, {
+        return this.usersService.createWithManager(manager, {
           email: registerDto.email,
           password: registerDto.password,
           role: Role.ADMIN,
           tenantId: tenant.id,
         });
-
-        return user;
       });
-
-      // Send verification email AFTER transaction commits (external service call)
-      await this.sendVerificationEmail(user);
-
-      return this.generateAuthResponse(user, context);
     } catch (error: unknown) {
       if (isPostgresUniqueViolation(error)) {
         throw new BadRequestException('auth.email_already_registered');
       }
       throw error;
     }
+
+    // The account exists now: a mail failure must not be reported as a failed registration.
+    // The user can ask for another verification email.
+    this.safeBackground('verification_email', () => this.sendVerificationEmail(committedUser));
+
+    return this.generateAuthResponse(committedUser, context);
   }
 
   async login(loginDto: LoginDto, context?: RequestContext): Promise<AuthResponseDto> {
@@ -189,8 +186,11 @@ export class AuthService {
       await this.lockoutService.clearAttempts(loginDto.email);
 
       if (context?.ipAddress) {
+        // Sign-in is a public route: without the user's tenant the alert email cannot be queued.
         this.safeBackground('suspicious_activity_check', () =>
-          this.sessionService.checkSuspiciousActivity(user.id, context.ipAddress!, user.email),
+          TenantContextService.run(user.tenantId, () =>
+            this.sessionService.checkSuspiciousActivity(user.id, context.ipAddress!, user.email),
+          ),
         );
       }
 
@@ -204,8 +204,8 @@ export class AuthService {
     }
   }
 
-  async generateMfaSecret(user: User): Promise<MfaResponseDto> {
-    return this.mfaService.generateMfaSecret(user);
+  async generateMfaSecret(user: User, proof?: MfaProofDto): Promise<MfaResponseDto> {
+    return this.mfaService.generateMfaSecret(user, proof);
   }
 
   async verifyMfaTotp(tempToken: string, code: string, context?: RequestContext): Promise<AuthResponseDto> {
@@ -238,12 +238,12 @@ export class AuthService {
     return this.mfaService.enableMfa(user, code);
   }
 
-  async disableMfa(user: User): Promise<void> {
-    return this.mfaService.disableMfa(user);
+  async disableMfa(user: User, proof?: MfaProofDto): Promise<void> {
+    return this.mfaService.disableMfa(user, proof);
   }
 
-  async generateRecoveryCodes(user: User): Promise<string[]> {
-    return this.mfaService.generateRecoveryCodes(user);
+  async regenerateRecoveryCodes(user: User, proof?: MfaProofDto): Promise<string[]> {
+    return this.mfaService.regenerateRecoveryCodes(user, proof);
   }
 
   async verifyRecoveryCode(user: User, code: string): Promise<boolean> {
@@ -255,64 +255,37 @@ export class AuthService {
   }
 
   async refreshTokens(refreshToken: string, context?: RequestContext): Promise<TokensDto> {
-    const tokenHash = this.tokenService.hashToken(refreshToken);
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      const rotation = await this.tokenService.rotateRefreshToken(manager, refreshToken, context);
+      if (rotation.kind !== 'ok') return rotation;
 
-    return this.dataSource.transaction(async (manager) => {
-      const storedToken = await manager.findOne(RefreshToken, {
-        where: { tokenHash },
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      if (!storedToken) {
-        throw new UnauthorizedException('auth.invalid_refresh_token');
-      }
-
-      const user =
-        storedToken.user ||
-        (await manager.findOne(User, {
-          where: { id: storedToken.userId },
-        }));
+      const user = await manager.findOne(User, { where: { id: rotation.session.userId } });
       if (!user?.isActive) {
         throw new UnauthorizedException('auth.user_not_found_or_inactive');
       }
-
-      const rememberMe = this.isRememberMeRefreshToken(storedToken);
-
-      if (!storedToken.isValid()) {
-        if (storedToken.isRevoked) {
-          const now = Date.now();
-          const lastUsedAtMs = storedToken.lastUsedAt?.getTime();
-          // 500 ms is enough to absorb truly concurrent refresh requests (e.g., two
-          // tabs racing). 10 s was a session-hijacking window: an attacker with a
-          // stolen token had 10 full seconds to issue their own refresh after first use.
-          const recentRevocationGraceMs = 500;
-
-          const isLikelyConcurrentRefresh =
-            typeof lastUsedAtMs === 'number' &&
-            now - lastUsedAtMs >= 0 &&
-            now - lastUsedAtMs <= recentRevocationGraceMs;
-          if (isLikelyConcurrentRefresh) {
-            return this.generateSessionTokens(user, context, rememberMe);
-          }
-
-          this.logger.warn({
-            message: 'Possible token reuse detected',
-            userId: storedToken.userId,
-            tokenId: storedToken.id,
-            ipAddress: context?.ipAddress,
-            userAgent: context?.userAgent,
-          });
-          await manager.update(RefreshToken, { userId: storedToken.userId, isRevoked: false }, { isRevoked: true });
-        }
-        throw new UnauthorizedException('auth.refresh_token_expired_or_revoked');
-      }
-
-      storedToken.isRevoked = true;
-      storedToken.lastUsedAt = new Date();
-      await manager.save(storedToken);
-
-      return this.generateSessionTokens(user, context, rememberMe);
+      return { kind: rotation.kind, user, refreshToken: rotation.refreshToken, sessionId: rotation.session.id };
     });
+
+    if (outcome.kind === 'ok') {
+      return {
+        accessToken: this.tokenService.signAccessToken(outcome.user, outcome.sessionId),
+        refreshToken: outcome.refreshToken,
+        expiresIn: this.tokenService.accessTokenExpiresIn,
+      };
+    }
+
+    if (outcome.kind === 'reused') {
+      const revoked = await this.tokenService.revokeTokenFamily(refreshToken, outcome.session.userId);
+      this.logger.warn({
+        message: 'Refresh token reuse detected; session family revoked',
+        userId: outcome.session.userId,
+        tokenId: outcome.session.id,
+        revoked,
+        ipAddress: context?.ipAddress,
+        userAgent: context?.userAgent,
+      });
+    }
+    throw new UnauthorizedException('auth.refresh_token_expired_or_revoked');
   }
 
   async logout(userId: string, refreshToken?: string, accessToken?: string): Promise<void> {
@@ -342,7 +315,23 @@ export class AuthService {
     if (!payload.tenantId || user.tenantId !== payload.tenantId) {
       throw new UnauthorizedException('auth.invalid_token_tenant');
     }
+
+    if (payload.impersonatedBy !== undefined || payload.impersonationSessionId !== undefined) {
+      await this.assertImpersonationActive(payload);
+    }
     return user;
+  }
+
+  /** Ending an impersonation session must end its access at once, not when the 4-hour token runs out. */
+  private async assertImpersonationActive(payload: TokenPayload): Promise<void> {
+    const sessions: unknown[] = await this.dataSource.query(
+      `SELECT 1 FROM impersonation_sessions
+        WHERE id = $1 AND platform_user_id = $2 AND tenant_id = $3 AND target_user_id = $4 AND is_active = true`,
+      [payload.impersonationSessionId, payload.impersonatedBy, payload.tenantId, payload.sub],
+    );
+    if (sessions.length === 0) {
+      throw new UnauthorizedException('platform.impersonation_session_ended');
+    }
   }
 
   async getActiveSessions(userId: string): Promise<RefreshToken[]> {
@@ -367,8 +356,10 @@ export class AuthService {
   }
 
   async resetPassword(token: string, newPassword: string): Promise<void> {
-    return this.passwordService.resetPassword(token, newPassword, async (userId) => {
-      await this.logoutAllSessions(userId);
+    return this.passwordService.resetPassword(token, newPassword, async (user) => {
+      await this.logoutAllSessions(user.id);
+      // Otherwise the new password looks wrong until the old lockout runs out.
+      await this.lockoutService.clearAttempts(user.email);
     });
   }
 
@@ -392,10 +383,11 @@ export class AuthService {
       throw new UnauthorizedException('common.user_not_found');
     }
 
+    // Public route: the tenant comes from the user the token was issued to.
+    await TenantContextService.run(user.tenantId, () => this.usersService.update(user.id, { emailVerified: true }));
+
     verificationToken.used = true;
     await this.emailVerificationRepository.save(verificationToken);
-
-    await this.usersService.update(user.id, { emailVerified: true });
 
     return true;
   }
@@ -419,33 +411,17 @@ export class AuthService {
     await this.sendVerificationEmail(user);
   }
 
-  private isRememberMeRefreshToken(storedToken: RefreshToken): boolean {
-    if (!(storedToken.createdAt instanceof Date) || !(storedToken.expiresAt instanceof Date)) {
-      return false;
-    }
-
-    const standardLifetimeMs = this.tokenService.refreshTokenExpiresIn * ONE_DAY_MS;
-    const tokenLifetimeMs = storedToken.expiresAt.getTime() - storedToken.createdAt.getTime();
-    return tokenLifetimeMs > standardLifetimeMs + REMEMBER_ME_TOKEN_LIFETIME_MARGIN_MS;
-  }
-
   private async generateSessionTokens(user: User, context?: RequestContext, rememberMe?: boolean): Promise<TokensDto> {
     return this.tokenService.generateTokens(user, context, rememberMe, (userId, userAgent, ipAddress, userEmail) => {
       this.safeBackground('new_device_check', () =>
-        this.sessionService.checkNewDevice(userId, userAgent, ipAddress, userEmail),
+        TenantContextService.run(user.tenantId, () =>
+          this.sessionService.checkNewDevice(userId, userAgent, ipAddress, userEmail),
+        ),
       );
     });
   }
 
-  async getCurrentUserProfile(user: User): Promise<{
-    id: string;
-    email: string;
-    role: string;
-    isActive: boolean;
-    isMfaEnabled: boolean;
-    tenantId: string;
-    tenantSlug: string;
-  }> {
+  async getCurrentUserProfile(user: User): Promise<CurrentUserDto> {
     const tenant = await this.tenantsService.findOne(user.tenantId);
 
     return {
@@ -456,6 +432,9 @@ export class AuthService {
       isMfaEnabled: user.isMfaEnabled,
       tenantId: user.tenantId,
       tenantSlug: tenant.slug,
+      tenantName: tenant.name,
+      tenantCurrency: tenant.baseCurrency,
+      tenantTimezone: tenant.timezone,
     };
   }
 

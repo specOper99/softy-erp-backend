@@ -31,7 +31,7 @@ describe('PayoutConsistencyCron', () => {
   };
 
   const mockTenantsService = {
-    findAll: jest.fn().mockResolvedValue([{ id: 'tenant-1' }]),
+    findAllForJobs: jest.fn().mockResolvedValue([{ id: 'tenant-1' }]),
   };
 
   const mockDistributedLockService = {

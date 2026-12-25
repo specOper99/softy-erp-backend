@@ -10,6 +10,7 @@ import { ApiErrors } from './common/errors/api-errors';
 import { initTracing } from './common/telemetry/tracing';
 import { corsOriginDelegate, getCorsOriginAllowlist } from './common/utils/cors-origins.util';
 import { configureSwagger } from './config/swagger.config';
+import { configureQueryParsing } from './config/query-parsing.config';
 import { patchTypeOrmMigrationOrdering } from './database/patch-typeorm-migration-order';
 import { assertRuntimeSchemaCompatibility } from './database/runtime-schema-validation';
 
@@ -28,6 +29,62 @@ import compression from 'compression';
 import express from 'express';
 import { DataSource } from 'typeorm';
 import { toErrorMessage } from './common/utils/error.util';
+import type { ValidationError } from 'class-validator';
+
+const VALIDATION_I18N_KEY_MAP: Record<string, string> = {
+  isNotEmpty: 'validation.required',
+  isDefined: 'validation.required',
+  isNotEmptyObject: 'validation.required',
+  isString: 'validation.must_be_string',
+  isNumber: 'validation.must_be_number',
+  isInt: 'validation.must_be_integer',
+  isPositive: 'validation.must_be_positive',
+  isNegative: 'validation.must_be_negative',
+  min: 'validation.min_value',
+  max: 'validation.max_value',
+  isBoolean: 'validation.must_be_boolean',
+  isDate: 'validation.must_be_date',
+  isDateString: 'validation.must_be_date',
+  isEmail: 'validation.invalid_email',
+  isUrl: 'validation.invalid_url',
+  isUUID: 'validation.invalid_uuid',
+  isPhoneNumber: 'validation.invalid_phone',
+  matches: 'validation.invalid_format',
+  minLength: 'validation.min_length',
+  maxLength: 'validation.max_length',
+  length: 'validation.invalid_length',
+  isEnum: 'validation.invalid_choice',
+  isArray: 'validation.must_be_array',
+  arrayMinSize: 'validation.array_min_size',
+  arrayMaxSize: 'validation.array_max_size',
+  arrayNotEmpty: 'validation.required',
+  isObject: 'validation.must_be_object',
+  nestedValidation: 'validation.invalid',
+  whitelistValidation: 'validation.invalid',
+  isOptional: 'validation.invalid',
+};
+
+function mapConstraintToI18nKey(constraint: string): string {
+  return VALIDATION_I18N_KEY_MAP[constraint] ?? 'validation.invalid';
+}
+
+function validationItemsFromErrors(errors: ValidationError[]): Array<{ property: string; code: string }> {
+  return errors.flatMap((error) => {
+    if (!error.constraints) return [];
+    return Object.keys(error.constraints).map((constraint) => ({
+      property: error.property,
+      code: mapConstraintToI18nKey(constraint),
+    }));
+  });
+}
+
+function createValidationException(errors: ValidationError[]): never {
+  const items = validationItemsFromErrors(errors);
+  if (items.length > 0) {
+    throw ApiErrors.validation(items);
+  }
+  throw ApiErrors.badRequest('validation.failed');
+}
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
@@ -69,6 +126,8 @@ async function bootstrap() {
     defaultVersion: '1',
   });
 
+  configureQueryParsing(app);
+
   // Validation pipe with i18n error mapping
   app.useGlobalPipes(
     new ValidationPipe({
@@ -80,66 +139,7 @@ async function bootstrap() {
       },
       // Map every validation error to an i18n translation key and return ALL
       // errors at once so the client can highlight every invalid field in one shot.
-      exceptionFactory: (errors) => {
-        // Constraint name → i18n key
-        const keyMap: Record<string, string> = {
-          // Presence
-          isNotEmpty: 'validation.required',
-          isDefined: 'validation.required',
-          isNotEmptyObject: 'validation.required',
-          // String
-          isString: 'validation.must_be_string',
-          // Number
-          isNumber: 'validation.must_be_number',
-          isInt: 'validation.must_be_integer',
-          isPositive: 'validation.must_be_positive',
-          isNegative: 'validation.must_be_negative',
-          min: 'validation.min_value',
-          max: 'validation.max_value',
-          // Boolean
-          isBoolean: 'validation.must_be_boolean',
-          // Date
-          isDate: 'validation.must_be_date',
-          isDateString: 'validation.must_be_date',
-          // Format
-          isEmail: 'validation.invalid_email',
-          isUrl: 'validation.invalid_url',
-          isUUID: 'validation.invalid_uuid',
-          isPhoneNumber: 'validation.invalid_phone',
-          matches: 'validation.invalid_format',
-          // Length
-          minLength: 'validation.min_length',
-          maxLength: 'validation.max_length',
-          length: 'validation.invalid_length',
-          // Enum / choice
-          isEnum: 'validation.invalid_choice',
-          // Array
-          isArray: 'validation.must_be_array',
-          arrayMinSize: 'validation.array_min_size',
-          arrayMaxSize: 'validation.array_max_size',
-          arrayNotEmpty: 'validation.required',
-          // Object
-          isObject: 'validation.must_be_object',
-          // Nested / whitelist
-          nestedValidation: 'validation.invalid',
-          whitelistValidation: 'validation.invalid',
-          // Misc
-          isOptional: 'validation.invalid',
-        };
-
-        const items = errors.flatMap((error) => {
-          if (!error.constraints) return [];
-          return Object.entries(error.constraints).map(([constraint]) => {
-            const i18nKey = keyMap[constraint] ?? 'validation.invalid';
-            return { property: error.property, code: i18nKey };
-          });
-        });
-
-        if (items.length > 0) {
-          throw ApiErrors.validation(items);
-        }
-        throw ApiErrors.badRequest('validation.failed');
-      },
+      exceptionFactory: createValidationException,
     }),
   );
 

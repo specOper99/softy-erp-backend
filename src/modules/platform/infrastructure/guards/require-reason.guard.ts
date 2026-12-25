@@ -10,7 +10,7 @@ interface RequestWithReason {
 
 @Injectable()
 export class RequireReasonGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  constructor(private readonly reflector: Reflector) {}
 
   canActivate(context: ExecutionContext): boolean {
     const requireReason = this.reflector.getAllAndOverride<boolean>(REQUIRE_REASON_KEY, [

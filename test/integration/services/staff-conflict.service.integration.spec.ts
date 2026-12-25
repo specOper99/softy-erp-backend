@@ -6,20 +6,15 @@ import { Client } from '../../../src/modules/clients/domain/entities/client.enti
 import { BookingStatus } from '../../../src/modules/bookings/domain/enums/booking-status.enum';
 import { StaffConflictService } from '../../../src/modules/bookings/application/staff-conflict.service';
 import { ServicePackage } from '../../../src/modules/catalog/domain/entities/service-package.entity';
-import { ProcessingType } from '../../../src/modules/catalog/domain/entities/task-type.entity';
-import { ServicePackageRepository } from '../../../src/modules/catalog/infrastructure/service-package.repository';
+import { ProcessingType } from '../../../src/modules/bookings/domain/entities/processing-type.entity';
 import { ProcessingTypeEligibility } from '../../../src/modules/hr/domain/entities/processing-type-eligibility.entity';
-import { ProcessingTypeEligibilityRepository } from '../../../src/modules/hr/infrastructure/processing-type-eligibility.repository';
 import { TaskAssignee } from '../../../src/modules/tasks/domain/entities/task-assignee.entity';
 import { Task } from '../../../src/modules/tasks/domain/entities/task.entity';
 import { TaskAssigneeRole } from '../../../src/modules/tasks/domain/enums/task-assignee-role.enum';
 import { TaskStatus } from '../../../src/modules/tasks/domain/enums/task-status.enum';
-import { TaskAssigneeRepository } from '../../../src/modules/tasks/infrastructure/task-assignee.repository';
-import { TaskRepository } from '../../../src/modules/tasks/infrastructure/task.repository';
-import { Tenant } from '../../../src/modules/tenants/entities/tenant.entity';
+import { Tenant } from '../../../src/modules/tenants/domain/entities/tenant.entity';
 import { User } from '../../../src/modules/users/domain/entities/user.entity';
 import { Role } from '../../../src/modules/users/domain/enums/role.enum';
-import { UserRepository } from '../../../src/modules/users/infrastructure/user.repository';
 import { createTestDataSource } from '../../utils/create-test-datasource';
 
 describe('StaffConflictService Integration Tests', () => {
@@ -50,16 +45,7 @@ describe('StaffConflictService Integration Tests', () => {
     taskAssigneeRepository = dataSource.getRepository(TaskAssignee);
     userRepository = dataSource.getRepository(User);
 
-    staffConflictService = new StaffConflictService(
-      new ServicePackageRepository(packageRepository),
-      new ProcessingTypeEligibilityRepository(processingTypeEligibilityRepository),
-      new UserRepository(userRepository),
-      new TaskAssigneeRepository(taskAssigneeRepository),
-      new TaskRepository(taskRepository),
-      {
-        find: jest.fn().mockResolvedValue([]),
-      } as never,
-    );
+    staffConflictService = new StaffConflictService(dataSource);
   });
 
   afterAll(async () => {

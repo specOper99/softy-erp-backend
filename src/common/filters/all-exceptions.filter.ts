@@ -104,7 +104,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const raw = exception.getResponse();
 
     if (typeof raw === 'string') {
-      return { message: this.resolvePlainStringMessage(raw, lang) };
+      return this.resolvePlainString(raw, lang);
     }
 
     if (typeof raw !== 'object' || raw === null) {
@@ -149,10 +149,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     if (typeof o['message'] === 'string') {
-      return { message: this.resolvePlainStringMessage(o['message'], lang) };
+      return this.resolvePlainString(o['message'], lang);
     }
 
     return { message: exception.message };
+  }
+
+  /** Exceptions thrown as a bare i18n key also report that key, so clients need not parse translated text. */
+  private resolvePlainString(s: string, lang: string): { message: string; code?: string } {
+    const message = this.resolvePlainStringMessage(s, lang);
+    return getRegisteredApiErrorKeys().has(s) ? { message, code: s } : { message };
   }
 
   private translateLegacyValidationOrKeyLine(line: string, lang: string, registered: Set<string>): string {

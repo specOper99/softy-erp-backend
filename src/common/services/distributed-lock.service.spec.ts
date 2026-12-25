@@ -23,6 +23,7 @@ describe('DistributedLockService', () => {
     eval: jest.Mock;
     exists: jest.Mock;
     quit: jest.Mock;
+    disconnect: jest.Mock;
     on: jest.Mock;
   };
 
@@ -39,6 +40,7 @@ describe('DistributedLockService', () => {
       eval: jest.fn(),
       exists: jest.fn(),
       quit: jest.fn().mockResolvedValue(undefined),
+      disconnect: jest.fn(),
       on: jest.fn(),
     };
     Redis.mockImplementation(() => mockRedis);
@@ -199,6 +201,75 @@ describe('DistributedLockService', () => {
     });
   });
 
+  describe('withLock renewal', () => {
+    const TTL = 30_000;
+    const ticks = async (count: number) => jest.advanceTimersByTimeAsync((TTL / 3) * count);
+    /** Runs until told to stop, as a job that takes longer than the TTL does. */
+    const startLongJob = () => {
+      let finish!: () => void;
+      let signal!: AbortSignal;
+      const done = service.withLock(
+        'long-job',
+        (received) => {
+          signal = received;
+          return new Promise<void>((resolve) => (finish = resolve));
+        },
+        { ttl: TTL },
+      );
+      return { done, finish: () => finish(), signal: () => signal };
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      mockRedis.set.mockResolvedValue('OK');
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it('keeps the lock past its TTL and stops renewing when the work ends', async () => {
+      mockRedis.eval.mockResolvedValue(1);
+      const job = startLongJob();
+
+      await ticks(6);
+      expect(mockRedis.eval).toHaveBeenCalledTimes(6);
+      expect(mockRedis.eval).toHaveBeenLastCalledWith(
+        expect.stringContaining('pexpire'),
+        1,
+        'lock:long-job',
+        expect.any(String),
+        String(TTL),
+      );
+      expect(job.signal().aborted).toBe(false);
+
+      job.finish();
+      await job.done;
+      await ticks(3);
+      expect(mockRedis.eval).toHaveBeenCalledTimes(7); // The release, and nothing after it.
+    });
+
+    it('signals the work when another holder has the lock', async () => {
+      mockRedis.eval.mockResolvedValue(0);
+      const job = startLongJob();
+
+      await ticks(1);
+      expect(job.signal().aborted).toBe(true);
+      job.finish();
+      await job.done;
+    });
+
+    it('survives one failed renewal but signals before the lock can expire unrenewed', async () => {
+      mockRedis.eval.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(1);
+      mockRedis.eval.mockRejectedValue(new Error('timeout'));
+      const job = startLongJob();
+
+      await ticks(3);
+      expect(job.signal().aborted).toBe(false);
+      await ticks(1);
+      expect(job.signal().aborted).toBe(true);
+      job.finish();
+      await job.done;
+    });
+  });
+
   describe('isLocked', () => {
     it('should return true when resource is locked', async () => {
       mockRedis.exists.mockResolvedValue(1);
@@ -223,6 +294,12 @@ describe('DistributedLockService', () => {
       await service.onModuleDestroy();
 
       expect(mockRedis.quit).toHaveBeenCalled();
+    });
+
+    it('shuts down when Redis is unreachable', async () => {
+      mockRedis.quit.mockRejectedValue(new Error('Connection is closed.'));
+      await expect(service.onModuleDestroy()).resolves.toBeUndefined();
+      expect(mockRedis.disconnect).toHaveBeenCalled();
     });
   });
 });

@@ -4,7 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { CqrsModule } from '@nestjs/cqrs';
 import { ScheduleModule } from '@nestjs/schedule';
-import { seconds, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { SentryModule } from '@sentry/nestjs/setup';
 import Redis from 'ioredis';
@@ -12,8 +12,9 @@ import { join } from 'node:path';
 import { DataSource } from 'typeorm';
 import { addTransactionalDataSource, getDataSourceByName } from 'typeorm-transactional';
 import { RESILIENCE_CONSTANTS } from './common/constants';
-import { databaseConfig } from './config';
+import { databaseConfig, financeConfig } from './config';
 import { validate } from './config/env-validation';
+import { createThrottlers } from './config/throttler.config';
 import { vaultLoader } from './config/vault.loader';
 
 // Common imports
@@ -32,6 +33,7 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
 import { LoggerModule } from './common/logger/logger.module';
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
 import { QueueModule } from './common/queue/queue.module';
+import { TrustedBffClientMiddleware } from './modules/auth/infrastructure/middleware/trusted-bff-client.middleware';
 import { TenantGuard } from './modules/tenants/infrastructure/guards/tenant.guard';
 import { TenantMiddleware } from './modules/tenants/infrastructure/middleware/tenant.middleware';
 
@@ -39,7 +41,6 @@ import { TenantMiddleware } from './modules/tenants/infrastructure/middleware/te
 import { ResilienceModule } from './common/resilience/resilience.module';
 import authConfig from './config/auth.config';
 import bookingConfig from './config/booking.config';
-import { financeConfig } from './config';
 import { CoreModule } from './modules/core/core.module';
 
 @Module({
@@ -71,32 +72,7 @@ import { CoreModule } from './modules/core/core.module';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => {
-        const getThrottleValue = (key: string, defaultValue: number): number => {
-          const value = configService.get<number | string>(key);
-          if (typeof value === 'number') {
-            return Number.isFinite(value) && value >= 1 ? Math.floor(value) : defaultValue;
-          }
-          const parsed = parseInt(String(value), 10);
-          return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : defaultValue;
-        };
-
-        const throttlers = [
-          {
-            name: 'short',
-            ttl: seconds(getThrottleValue('THROTTLE_SHORT_TTL_SECONDS', 1)),
-            limit: getThrottleValue('THROTTLE_SHORT_LIMIT', 3),
-          },
-          {
-            name: 'medium',
-            ttl: seconds(getThrottleValue('THROTTLE_MEDIUM_TTL_SECONDS', 10)),
-            limit: getThrottleValue('THROTTLE_MEDIUM_LIMIT', 20),
-          },
-          {
-            name: 'long',
-            ttl: seconds(getThrottleValue('THROTTLE_LONG_TTL_SECONDS', 60)),
-            limit: getThrottleValue('THROTTLE_LONG_LIMIT', 100),
-          },
-        ];
+        const throttlers = createThrottlers(configService);
 
         // Use Redis-backed storage when REDIS_URL is set so throttle counters
         // are shared across instances. Falls back to in-memory storage when
@@ -107,7 +83,9 @@ import { CoreModule } from './modules/core/core.module';
         }
         return {
           throttlers,
-          storage: new ThrottlerStorageRedisService(new Redis(redisUrl, { lazyConnect: true })),
+          storage: new ThrottlerStorageRedisService(
+            new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 1 }),
+          ),
         };
       },
     }),
@@ -232,6 +210,7 @@ import { CoreModule } from './modules/core/core.module';
   ],
   providers: [
     // Middleware providers for DI
+    TrustedBffClientMiddleware,
     CorrelationIdMiddleware,
     TenantMiddleware,
     {
@@ -258,6 +237,8 @@ import { CoreModule } from './modules/core/core.module';
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
+    // First: everything after it (logs, rate limits, sessions) reads the client IP.
+    consumer.apply(TrustedBffClientMiddleware).forRoutes('*path');
     consumer.apply(CorrelationIdMiddleware).forRoutes('*path');
     consumer.apply(TenantMiddleware).forRoutes('*path');
   }

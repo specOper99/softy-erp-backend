@@ -56,8 +56,9 @@ Wire those values into the backend resource Environment Variables (table below).
 | `PASSWORD_RESET_TOKEN_SECRET` | Yes | **runtime only** |
 | `ENCRYPTION_KEY` | Yes | ≥32 chars — **runtime only** |
 | `CORS_ORIGINS` | Yes | Comma-separated frontend origins |
+| `BFF_SHARED_SECRET` | Recommended | ≥32 chars, **the same value in the frontend app** — runtime only. Without it all visitors share one rate limit and show the web server's address in their session list |
 | `RUN_MIGRATIONS_ON_BOOT` | Yes (Dockerfile Application) | `true` so entrypoint applies migrations before Nest |
-| `PAYOUT_GATEWAY` | Yes (prod) | `disabled` until a real bank/ACH gateway is wired |
+| `PAYOUT_GATEWAY` | Yes (prod) | `manual-bank` for ManualBankTransfer (ops confirm), or `disabled` until ready. Never `mock`. |
 | `MIGRATION_WAIT_RETRIES` | Recommended | `30` (not `60`) so wait ≤ HEALTHCHECK `start-period` 240s |
 | `MIGRATION_WAIT_DELAY` | Recommended | `5` |
 | `NODE_ENV` | Yes | `production` — **runtime only** (build stage forces development for `npm ci`/`build`) |
@@ -71,7 +72,7 @@ Wire those values into the backend resource Environment Variables (table below).
 | Setting | Value |
 |---------|--------|
 | `RUN_MIGRATIONS_ON_BOOT` | `true` (runtime) |
-| `PAYOUT_GATEWAY` | `disabled` |
+| `PAYOUT_GATEWAY` | `manual-bank` (or `disabled` until payroll payouts enabled) |
 | `MIGRATION_WAIT_RETRIES` | `30` |
 | Secrets (JWT, DB, encryption, seed passwords, …) | Runtime only — never Buildtime |
 | Replicas | `1` while boot-migrate on |

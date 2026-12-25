@@ -146,6 +146,13 @@ describe('AllExceptionsFilter', () => {
       );
     });
 
+    it('reports the i18n key as code when an exception is thrown with a bare key', () => {
+      filter.catch(new HttpException('auth.account_deactivated', HttpStatus.UNAUTHORIZED), mockHost);
+      expect(mockHost.mockResponse.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'auth.account_deactivated' }),
+      );
+    });
+
     it('should translate validation batch with errors array', () => {
       const exception = new HttpException(
         {

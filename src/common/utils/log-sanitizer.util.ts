@@ -10,12 +10,18 @@ export class LogSanitizer {
 
     const sanitized: Record<string, unknown> = {};
     const constructor = value.constructor;
-    const piiFields = (Reflect.getMetadata(PII_METADATA_KEY, constructor) as string[]) || [];
+    const piiFields = (Reflect.getMetadata(PII_METADATA_KEY, constructor) as string[]) ?? [];
 
     for (const key of Object.keys(value as Record<string, unknown>)) {
       const val = (value as Record<string, unknown>)[key];
       const isPii = piiFields.includes(key) || this.matchesPiiPattern(key);
-      sanitized[key] = isPii ? this.MASK : typeof val === 'object' && val !== null ? this.sanitize(val) : val;
+      if (isPii) {
+        sanitized[key] = this.MASK;
+      } else if (typeof val === 'object' && val !== null) {
+        sanitized[key] = this.sanitize(val);
+      } else {
+        sanitized[key] = val;
+      }
     }
 
     return sanitized;

@@ -62,7 +62,11 @@ export function createMockExecutionContext(
   };
 
   const mockHandler = overrides.handler ?? jest.fn();
-  const mockClass = overrides.class ?? class MockClass {};
+  const mockClass =
+    overrides.class ??
+    (class MockClass {
+      readonly __mockLabel = 'ExecutionContextMockClass';
+    } as unknown as new (...args: unknown[]) => unknown);
 
   return {
     switchToHttp: jest.fn().mockReturnValue({
@@ -103,13 +107,18 @@ export function createMockReflector(getAllAndOverrideReturn?: unknown): jest.Moc
   } as unknown as jest.Mocked<Reflector>;
 }
 
+type GuardTestProvider = {
+  provide: string | symbol | (new (...args: unknown[]) => unknown);
+  useValue: unknown;
+};
+
 /**
  * Creates a standard guard test module setup
  * Eliminates duplication across guard spec files
  */
 export async function createGuardTestModule<T>(
   GuardClass: new (...args: unknown[]) => T,
-  providers: Array<{ provide: string | symbol | (new (...args: unknown[]) => unknown); useValue: unknown }> = [],
+  providers: GuardTestProvider[] = [],
 ): Promise<{ module: TestingModule; guard: T }> {
   const mockReflector = createMockReflector();
 

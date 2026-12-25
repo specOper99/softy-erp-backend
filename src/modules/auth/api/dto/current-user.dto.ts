@@ -1,4 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { Currency } from '../../../finance/domain/enums/currency.enum';
 
 /** Shape returned by GET /auth/me. */
 export class CurrentUserDto {
@@ -22,4 +23,13 @@ export class CurrentUserDto {
 
   @ApiProperty()
   tenantSlug: string;
+
+  @ApiProperty({ example: 'Softy Studio' })
+  tenantName: string;
+
+  @ApiProperty({ enum: Currency, description: "The studio's base currency" })
+  tenantCurrency: Currency;
+
+  @ApiProperty({ example: 'Asia/Baghdad' })
+  tenantTimezone: string;
 }

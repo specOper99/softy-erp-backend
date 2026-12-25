@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class TaskCompletedEvent implements IEvent {
+export class TaskCompletedEvent {
   readonly type = 'TaskCompleted' as const;
 
   constructor(

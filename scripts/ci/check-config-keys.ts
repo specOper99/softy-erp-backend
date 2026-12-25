@@ -70,27 +70,29 @@ function loadRegisteredConfigKeys(): Set<string> {
 
   for (const fileName of configFiles) {
     const contents = readFileSync(join(configDir, fileName), 'utf8');
-    const namespaceMatch = contents.match(/registerAs\(\s*['"]([^'"]+)['"]/u);
+    const namespaceMatch = /registerAs\(\s*['"]([^'"]+)['"]/u.exec(contents);
     if (!namespaceMatch?.[1]) {
       continue;
     }
 
     const namespace = namespaceMatch[1];
-    const returnMatch = contents.match(/registerAs\(\s*['"][^'"]+['"]\s*,\s*\(\)\s*=>\s*\(\{([\s\S]*?)\}\)\s*\)/u);
+    const returnMatch = /registerAs\(\s*['"][^'"]+['"]\s*,\s*\(\)\s*=>\s*\(\{([\s\S]*?)\}\)\s*\)/u.exec(contents);
     if (!returnMatch?.[1]) {
       continue;
     }
 
     const objectBody = `{${returnMatch[1]}}`;
     try {
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- CI script evaluates static config object literals.
-      const parsed = Function(`"use strict"; return (${objectBody});`)() as Record<string, unknown>;
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- CI script evaluates static config object literals only.
+      const parsed = new Function(`"use strict"; return (${objectBody});`)() as Record<string, unknown>; // NOSONAR S1523 — static config/*.config.ts object literals; no user input
       flattenRegisteredKeys(parsed, namespace, keys);
     } catch {
       // Fall back to top-level key scan when the config factory uses helpers.
-      const topLevelKeys = [...objectBody.matchAll(/^\s*([A-Za-z0-9_]+)\s*:/gmu)].map((match) => match[1]);
-      for (const key of topLevelKeys) {
-        keys.add(`${namespace}.${key}`);
+      for (const bodyLine of objectBody.split('\n')) {
+        const key = /^[ \t]*(\w+)[ \t]*:/.exec(bodyLine)?.[1];
+        if (key) {
+          keys.add(`${namespace}.${key}`);
+        }
       }
     }
   }
@@ -114,7 +116,7 @@ for (const filePath of walkTsFiles(srcDir)) {
   const configGetMatches = contents.matchAll(/configService\.get(?:OrThrow)?(?:<[^>]*>)?\(\s*['"]([^'"]+)['"]/gu);
   for (const match of configGetMatches) {
     const key = match[1];
-    if (!key || !key.includes('.')) {
+    if (!key?.includes('.')) {
       continue;
     }
 
@@ -131,13 +133,15 @@ for (const filePath of walkTsFiles(srcDir)) {
       (registeredKey) => registeredKey.startsWith(`${namespace}.`) && registeredKey.endsWith(leaf),
     );
     if (sibling) {
-      violations.push(`${relativePath}: configService.get('${key}') — did you mean '${sibling}'?`);
+      const suggestion = `configService.get('${key}') — did you mean '${sibling}'?`;
+      violations.push(`${relativePath}: ${suggestion}`);
     }
   }
 }
 
 if (violations.length > 0) {
-  fail(`Config key safety violations:\n${violations.map((violation) => `- ${violation}`).join('\n')}`);
+  const detailLines = violations.map((violation) => `- ${violation}`).join('\n');
+  fail(`Config key safety violations:\n${detailLines}`);
 }
 
 console.info('Config key safety check passed.');

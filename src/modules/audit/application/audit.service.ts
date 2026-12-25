@@ -5,15 +5,18 @@ import { Queue } from 'bullmq';
 import { Counter } from 'prom-client';
 import { DataSource } from 'typeorm';
 import { PII_FIELD_PATTERNS } from '../../../common/decorators/pii.decorator';
+import { getRequestContext } from '../../../common/logger/request-context';
 import { RuntimeFailure } from '../../../common/errors/runtime-failure';
 import { MetricsFactory } from '../../../common/services/metrics.factory';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
 import { toErrorMessage } from '../../../common/utils/error.util';
+import { getTenantTimeZone } from '../../bookings/infrastructure/persistence/booking-schedule.helper';
+import { resolveRangeEnd, resolveRangeStart } from '../../finance/domain/helpers/calendar-date.util';
 import { AuditLogFilterDto } from '../api/dto/audit-log-filter.dto';
 import { CreateAuditLogDto } from '../api/dto/create-audit-log.dto';
-import { AuditLog } from '../domain/entities';
 import { AuditLogRepository } from '../infrastructure/audit-log.repository';
+import { AuditLog } from '../infrastructure/persistence/audit-log.entity';
 import { AuditPublisher } from './audit.publisher';
 
 export interface ChainVerificationResult {
@@ -22,6 +25,15 @@ export interface ChainVerificationResult {
   brokenAt?: string;
   errorMessage?: string;
 }
+
+/** In the notes of what a platform operator did while signed in as a studio user. */
+const SUPPORT_SESSION_NOTE = 'Support session';
+
+export type AuditLogView = AuditLog & {
+  /** Full name, or email without a profile. Null when the system did it or the user is gone. */
+  userName: string | null;
+  bySupport: boolean;
+};
 
 @Injectable()
 export class AuditService implements AuditPublisher {
@@ -47,8 +59,15 @@ export class AuditService implements AuditPublisher {
     // Removed EntityManager as it is not used in async processing
   ): Promise<void> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
+    const request = getRequestContext();
     const sanitizedData = {
       ...data,
+      // Jobs have neither, so an entry without a user was made by the system.
+      userId: data.userId ?? TenantContextService.getCurrentUserIdOrNull() ?? undefined,
+      ipAddress: data.ipAddress ?? request?.ip,
+      notes: request?.impersonationSessionId
+        ? [data.notes, `${SUPPORT_SESSION_NOTE} ${request.impersonationSessionId}`].filter(Boolean).join(' | ')
+        : data.notes,
       oldValues: this.sanitize(data.oldValues) as Record<string, unknown> | null | undefined,
       newValues: this.sanitize(data.newValues) as Record<string, unknown> | null | undefined,
       tenantId, // Pass tenantId explicitly as context won't exist in worker
@@ -145,10 +164,14 @@ export class AuditService implements AuditPublisher {
     return { valid: true, totalChecked: logs.length };
   }
 
-  async findAllCursor(query: AuditLogFilterDto): Promise<{ data: AuditLog[]; nextCursor: string | null }> {
+  async findAllCursor(query: AuditLogFilterDto): Promise<{ data: AuditLogView[]; nextCursor: string | null }> {
     const queryBuilder = this.auditRepository.createQueryBuilder('audit');
+    const timeZone =
+      query.startDate || query.endDate
+        ? await getTenantTimeZone(this.dataSource.manager, TenantContextService.getTenantIdOrThrow())
+        : 'UTC';
 
-    return CursorPaginationHelper.paginate(queryBuilder, {
+    const page = await CursorPaginationHelper.paginate(queryBuilder, {
       cursor: query.cursor,
       limit: query.limit,
       alias: 'audit',
@@ -169,28 +192,54 @@ export class AuditService implements AuditPublisher {
 
         if (query.startDate) {
           qb.andWhere('audit.createdAt >= :startDate', {
-            startDate: new Date(query.startDate),
+            startDate: resolveRangeStart(query.startDate, timeZone),
           });
         }
 
         if (query.endDate) {
-          qb.andWhere('audit.createdAt <= :endDate', {
-            endDate: new Date(query.endDate),
+          qb.andWhere('audit.createdAt < :endDate', {
+            endDate: resolveRangeEnd(query.endDate, timeZone),
           });
         }
       },
     });
+    return { ...page, data: await this.withUserNames(page.data) };
   }
 
-  async findOne(id: string): Promise<AuditLog | null> {
+  async findOne(id: string): Promise<AuditLogView | null> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-    return this.auditRepository.findOne({
+    const log = await this.auditRepository.findOne({
       where: { id, tenantId },
     });
+    return log ? (await this.withUserNames([log]))[0]! : null;
   }
+
+  private async withUserNames(logs: AuditLog[]): Promise<AuditLogView[]> {
+    const userIds = [...new Set(logs.map((log) => log.userId).filter(Boolean))];
+    const users: Array<{ id: string; name: string }> =
+      userIds.length === 0
+        ? []
+        : await this.dataSource.manager.query(
+            `SELECT u.id, COALESCE(NULLIF(TRIM(CONCAT_WS(' ', p.first_name, p.last_name)), ''), u.email) AS name
+             FROM users u
+             LEFT JOIN profiles p ON p.user_id = u.id AND p.tenant_id = u.tenant_id AND p.deleted_at IS NULL
+             WHERE u.tenant_id = $1 AND u.id::text = ANY($2)`,
+            [TenantContextService.getTenantIdOrThrow(), userIds],
+          );
+    const names = new Map(users.map((user) => [user.id, user.name]));
+    return logs.map((log) =>
+      Object.assign(log, {
+        userName: names.get(log.userId) ?? null,
+        bySupport: log.notes?.includes(SUPPORT_SESSION_NOTE) ?? false,
+      }),
+    );
+  }
+
   private sanitize(data: unknown): unknown {
     if (!data) return data;
     if (typeof data !== 'object') return data;
+    // Spreading a Date below would leave nothing of it.
+    if (data instanceof Date) return data.toISOString();
 
     if (Array.isArray(data)) {
       return data.map((item) => this.sanitize(item));
@@ -200,7 +249,7 @@ export class AuditService implements AuditPublisher {
     for (const key of Object.keys(sanitized)) {
       const lowerKey = key.toLowerCase().replace(/[^a-z]/g, '');
       const isSensitive = PII_FIELD_PATTERNS.some(
-        (pattern) => pattern === lowerKey || lowerKey.includes(pattern.replace(/_/g, '')),
+        (pattern) => pattern === lowerKey || lowerKey.includes(pattern.replaceAll('_', '')),
       );
 
       if (isSensitive) {

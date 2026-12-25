@@ -12,28 +12,57 @@ import {
   UseGuards,
   BadRequestException,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { IsNotEmpty, IsOptional, IsString, Length, MaxLength } from 'class-validator';
+import { minutes, SkipThrottle, Throttle } from '@nestjs/throttler';
+import { PII } from '../../../../common/decorators';
+import { AuthThrottlerGuard } from '../../../../common/guards/auth-throttler.guard';
 import { RequireContext } from '../../../../common/decorators/context.decorator';
 import { ContextType } from '../../../../common/enums/context-type.enum';
 import { PlatformContextGuard } from '../../../../common/guards/platform-context.guard';
 import type { Language } from '../../../../common/i18n';
 import { I18nLang, I18nService } from '../../../../common/i18n';
 import { PlatformJwtAuthGuard } from '../../infrastructure/guards/platform-jwt-auth.guard';
+import type { PlatformValidatedUser } from '../../infrastructure/strategies/platform-jwt.strategy';
 import { MFAService } from '../../application/mfa.service';
 
 interface AuthenticatedRequest {
-  user: {
-    userId: string;
-  };
+  user: Pick<PlatformValidatedUser, 'id'>;
 }
 
-class VerifyMFADto {
+export class VerifyMFADto {
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @Length(6, 6)
   code: string;
 }
 
-class DisableMFADto {
+export class DisableMFADto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
   password: string;
-  reason: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
+}
+
+export class RegenerateBackupCodesDto {
+  @ApiPropertyOptional({ description: 'Current account password' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @PII()
+  password?: string;
+
+  @ApiPropertyOptional({ example: '123456', description: 'Current TOTP code, as an alternative to the password' })
+  @IsOptional()
+  @IsString()
+  @Length(6, 6)
+  code?: string;
 }
 
 /**
@@ -42,7 +71,7 @@ class DisableMFADto {
 @ApiTags('Platform - MFA')
 @ApiBearerAuth('platform-auth')
 @SkipTenant()
-@UseGuards(PlatformContextGuard, PlatformJwtAuthGuard)
+@UseGuards(PlatformJwtAuthGuard, PlatformContextGuard)
 @RequireContext(ContextType.PLATFORM)
 @Controller('platform/mfa')
 export class MFAController {
@@ -84,8 +113,12 @@ export class MFAController {
   })
   @ApiResponse({ status: 400, description: 'MFA already enabled' })
   async setupMFA(@Request() req: AuthenticatedRequest) {
-    const userId: string = req.user.userId;
+    const userId: string = req.user.id;
     const user = await this.mfaService.getUserById(userId);
+    if (user.mfaEnabled) {
+      // Setup stores a new secret, which would replace the one in use without any proof.
+      throw new BadRequestException('auth.mfa_already_enabled');
+    }
 
     const mfaSetup = await this.mfaService.setupMFA(userId, user.email);
 
@@ -124,11 +157,12 @@ export class MFAController {
     @Request() req: AuthenticatedRequest,
     @I18nLang() lang: Language,
   ) {
-    const userId: string = req.user.userId;
-    const user = await this.mfaService.getUserById(userId);
+    const userId: string = req.user.id;
+    // mfaSecret is excluded from ordinary reads.
+    const user = await this.mfaService.getUserWithFields(userId, ['mfaSecret']);
 
-    if (!user || !user.mfaSecret) {
-      throw new BadRequestException('MFA not set up');
+    if (!user.mfaSecret) {
+      throw new BadRequestException('auth.mfa_setup_not_started');
     }
 
     const isValid = this.mfaService.verifyToken(user.mfaSecret, dto.code);
@@ -165,9 +199,9 @@ export class MFAController {
       },
     },
   })
-  @ApiResponse({ status: 401, description: 'Invalid password' })
+  @ApiResponse({ status: 400, description: 'Invalid password' })
   async disableMFA(@Body() dto: DisableMFADto, @Request() req: AuthenticatedRequest, @I18nLang() lang: Language) {
-    const userId: string = req.user.userId;
+    const userId: string = req.user.id;
     await this.mfaService.disableMfa(userId, dto.password);
 
     return {
@@ -191,24 +225,29 @@ export class MFAController {
     schema: {
       type: 'object',
       properties: {
+        enabled: { type: 'boolean', description: 'false while a started setup is not confirmed yet' },
         remaining: { type: 'number' },
       },
     },
   })
   async getBackupCodes(@Request() req: AuthenticatedRequest) {
-    const userId: string = req.user.userId;
-    const user = await this.mfaService.getUserWithFields(userId, ['mfaRecoveryCodes']);
+    const userId: string = req.user.id;
+    const user = await this.mfaService.getUserWithFields(userId, ['mfaEnabled', 'mfaRecoveryCodes']);
 
     return {
-      remaining: (user.mfaRecoveryCodes || []).length,
+      enabled: user.mfaEnabled,
+      remaining: (user.mfaRecoveryCodes ?? []).length,
     };
   }
 
   @Post('regenerate-backup-codes')
+  @UseGuards(AuthThrottlerGuard)
+  @SkipThrottle({ short: true, medium: true, long: true })
+  @Throttle({ default: { limit: 5, ttl: minutes(5) } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Regenerate backup codes',
-    description: `Generate a new set of backup codes, invalidating all previous codes.
+    description: `Generate a new set of backup codes, invalidating all previous codes. Requires the password or a current code.
 
 **⚠️ Important:** Store the new codes securely. Previous codes will no longer work.`,
   })
@@ -227,10 +266,14 @@ export class MFAController {
       },
     },
   })
-  @ApiResponse({ status: 400, description: 'auth.mfa_not_enabled' })
-  async regenerateBackupCodes(@Request() req: AuthenticatedRequest) {
-    const userId: string = req.user.userId;
+  @ApiResponse({ status: 400, description: 'MFA not enabled, or password or code missing or wrong' })
+  async regenerateBackupCodes(@Body() proof: RegenerateBackupCodesDto, @Request() req: AuthenticatedRequest) {
+    const userId: string = req.user.id;
     const user = await this.mfaService.getUserById(userId);
+    if (!user.mfaEnabled) {
+      throw new BadRequestException('auth.mfa_not_enabled');
+    }
+    await this.mfaService.assertProof(userId, proof);
 
     const mfaSetup = await this.mfaService.setupMFA(userId, user.email);
     await this.mfaService.updateBackupCodes(userId, mfaSetup.backupCodes);

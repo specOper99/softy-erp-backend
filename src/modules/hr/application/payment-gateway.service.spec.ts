@@ -1,8 +1,10 @@
+import { Logger } from '@nestjs/common';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import {
   createPaymentGatewayProviders,
   DisabledPaymentGatewayService,
+  ManualBankTransferPaymentGateway,
   MockPaymentGatewayService,
   PAYMENT_GATEWAY,
   resolvePayoutGatewayMode,
@@ -46,6 +48,12 @@ describe('resolvePayoutGatewayMode', () => {
     delete process.env.PAYOUT_GATEWAY;
     expect(resolvePayoutGatewayMode()).toBe('disabled');
   });
+
+  it('resolves manual-bank in production', () => {
+    process.env.NODE_ENV = 'production';
+    process.env.PAYOUT_GATEWAY = 'manual-bank';
+    expect(resolvePayoutGatewayMode()).toBe('manual-bank');
+  });
 });
 
 describe('createPaymentGatewayProviders', () => {
@@ -85,6 +93,71 @@ describe('createPaymentGatewayProviders', () => {
     process.env.NODE_ENV = 'production';
     process.env.PAYOUT_GATEWAY = 'mock';
     expect(() => createPaymentGatewayProviders()).toThrow(/not allowed in production/);
+  });
+
+  it('wires ManualBankTransfer gateway when PAYOUT_GATEWAY=manual-bank', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.PAYOUT_GATEWAY = 'manual-bank';
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: createPaymentGatewayProviders(),
+    }).compile();
+
+    const gateway = module.get<PaymentGateway>(PAYMENT_GATEWAY);
+    expect(gateway).toBeInstanceOf(ManualBankTransferPaymentGateway);
+  });
+});
+
+describe('ManualBankTransferPaymentGateway', () => {
+  let gateway: ManualBankTransferPaymentGateway;
+
+  beforeEach(async () => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [ManualBankTransferPaymentGateway],
+    }).compile();
+    gateway = module.get(ManualBankTransferPaymentGateway);
+  });
+
+  it('records intent as awaiting transfer', async () => {
+    const result = await gateway.triggerPayout({
+      employeeName: 'Ada',
+      bankAccount: 'IBAN',
+      amount: 100,
+      referenceId: 'REF-MANUAL-1',
+    });
+    expect(result).toEqual({
+      success: true,
+      awaitingTransfer: true,
+      transactionReference: 'MANUAL_INTENT_REF-MANUAL-1',
+    });
+    await expect(gateway.checkPayoutStatus('REF-MANUAL-1')).resolves.toEqual({
+      status: 'AWAITING_TRANSFER',
+      transactionReference: 'MANUAL_INTENT_REF-MANUAL-1',
+    });
+  });
+
+  it('confirms transfer with bank reference', async () => {
+    await gateway.triggerPayout({
+      employeeName: 'Ada',
+      bankAccount: 'IBAN',
+      amount: 100,
+      referenceId: 'REF-MANUAL-2',
+    });
+    await expect(gateway.confirmTransfer('REF-MANUAL-2', 'BANK-99')).resolves.toEqual({
+      status: 'COMPLETED',
+      transactionReference: 'BANK-99',
+    });
+    await expect(gateway.checkPayoutStatus('REF-MANUAL-2')).resolves.toEqual({
+      status: 'COMPLETED',
+      transactionReference: 'BANK-99',
+    });
+  });
+
+  it('rejects empty bank reference on confirm', async () => {
+    await expect(gateway.confirmTransfer('REF-X', '   ')).resolves.toEqual({
+      status: 'FAILED',
+      transactionReference: undefined,
+    });
   });
 });
 
@@ -127,6 +200,19 @@ describe('MockPaymentGatewayService', () => {
   });
 
   describe('triggerPayout', () => {
+    it('never writes the bank account to the log', async () => {
+      const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+      await service.triggerPayout({
+        employeeName: 'John Doe',
+        bankAccount: 'IQ98-1234',
+        amount: 10,
+        referenceId: 'ref-1',
+      });
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('ref-1'));
+      expect(JSON.stringify(log.mock.calls)).not.toContain('IQ98-1234');
+      log.mockRestore();
+    });
+
     it('should return success for valid payout', async () => {
       service.failureRoll = 50;
       service.referenceSuffix = '1234ABCD';

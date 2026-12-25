@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsArray, IsDateString, IsEnum, IsOptional, IsString, IsUUID } from 'class-validator';
+import { QueryBoolean } from '../../../../common/decorators/query-boolean.decorator';
 import { BookingStatus } from '../../domain/enums/booking-status.enum';
 
 // Mixin base must accept arbitrary constructor args (NestJS mapped-type pattern).
@@ -46,11 +47,21 @@ export function WithBookingFilterFields<TBase extends Constructor>(Base: TBase) 
     @IsOptional()
     @IsUUID()
     clientId?: string;
+
+    @ApiPropertyOptional({ description: 'true: the client still owes money; false: fully paid' })
+    @QueryBoolean()
+    hasBalance?: boolean;
   }
 
   return BookingFilterFieldsHost;
 }
 
-class BookingFilterFieldsDtoBase {}
+/**
+ * Empty mixin host — fields come from WithBookingFilterFields. The marker must stay static: an instance field is an
+ * unknown property to the ValidationPipe, which then rejects every request that uses the DTO.
+ */
+class BookingFilterFieldsDtoBase {
+  static readonly isMixinHost = true;
+}
 
 export class BookingFilterFieldsDto extends WithBookingFilterFields(BookingFilterFieldsDtoBase) {}

@@ -17,5 +17,7 @@
   "availability_slot_start_must_be_before_end": "يجب أن يكون وقت البدء قبل وقت الانتهاء",
   "invalid_date_format": "يجب أن يكون التاريخ بصيغة YYYY-MM-DD",
   "invalid_time_format": "يجب أن يكون الوقت بصيغة HH:mm",
-  "availability_slot_overlap": "تتداخل فترة التوفر هذه مع فترة موجودة"
+  "availability_slot_overlap": "تتداخل فترة التوفر هذه مع فترة موجودة",
+  "payout_gateway_disabled": "لم يتم تشغيل الرواتب لأن صرف الرواتب معطّل على هذا الخادم. اطلب من المسؤول تفعيل طريقة صرف، ثم أعد تشغيل الرواتب",
+  "profile_restore_conflict": "لدى هذا الموظف ملف شخصي نشط بالفعل، لذلك لا يمكن استعادة الملف المحذوف"
 }

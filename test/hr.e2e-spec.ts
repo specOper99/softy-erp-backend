@@ -1,22 +1,11 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
 import { Profile } from '../src/modules/hr/domain/entities/profile.entity';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { unwrapListData } from './utils/e2e-response';
 import { seedTestDatabase } from './utils/seed-data';
-
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
+import { TEST_SECRETS } from './secrets';
 
 describe('HR Module E2E Tests', () => {
   let app: INestApplication;
@@ -27,33 +16,9 @@ describe('HR Module E2E Tests', () => {
   let tenantHost: string;
 
   beforeAll(async () => {
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'softYERP123!';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || TEST_SECRETS.SEED_FALLBACK;
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: { enableImplicitConversion: true },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     const dataSource = app.get(DataSource);
     const seedData = await seedTestDatabase(dataSource);
@@ -65,7 +30,8 @@ describe('HR Module E2E Tests', () => {
     const staffProfile = await profileRepo.findOne({
       where: { userId: seedData.staff.id },
     });
-    createdProfileId = staffProfile?.id as string;
+    if (!staffProfile) throw new Error('The seeder created no staff profile');
+    createdProfileId = staffProfile.id;
     testUserId = seedData.admin.id;
 
     // Login as admin
@@ -136,14 +102,12 @@ describe('HR Module E2E Tests', () => {
           .set('Authorization', `Bearer ${accessToken}`)
           .expect(200);
 
-        expect(unwrapListData(response.body)).toBeInstanceOf(Array);
+        expect(unwrapListData<{ id: string }>(response.body).map(({ id }) => id)).toContain(createdProfileId);
       });
     });
 
     describe('GET /api/v1/hr/profiles/:id', () => {
       it('should return a specific profile', async () => {
-        if (!createdProfileId) return;
-
         const response = await request(app.getHttpServer())
           .get(`/api/v1/hr/profiles/${createdProfileId}`)
           .set('Host', tenantHost)
@@ -156,8 +120,6 @@ describe('HR Module E2E Tests', () => {
 
     describe('PATCH /api/v1/hr/profiles/:id', () => {
       it('should update a profile', async () => {
-        if (!createdProfileId) return;
-
         const response = await request(app.getHttpServer())
           .patch(`/api/v1/hr/profiles/${createdProfileId}`)
           .set('Host', tenantHost)
@@ -181,20 +143,9 @@ describe('HR Module E2E Tests', () => {
           .set('Authorization', `Bearer ${accessToken}`)
           .expect(201);
 
-        expect(response.body.data).toHaveProperty('totalPayout');
-        expect(response.body.data).toHaveProperty('transactionIds');
-        expect(Array.isArray(response.body.data.transactionIds)).toBe(true);
-
-        if (response.body.data.transactionIds.length > 0) {
-          const txnId = response.body.data.transactionIds[0];
-          const txnRes = await request(app.getHttpServer())
-            .get(`/api/v1/transactions/${txnId}`)
-            .set('Host', tenantHost)
-            .set('Authorization', `Bearer ${accessToken}`)
-            .expect(200);
-
-          expect(txnRes.body.data.payoutId).toBeDefined();
-        }
+        // Salaries: 6000 for the staff member updated above, 7000 for the user created above.
+        // The expense is posted when each payout completes (workflows.e2e-spec.ts).
+        expect(response.body.data).toMatchObject({ totalPayout: 13000, transactionIds: [] });
       });
     });
   });

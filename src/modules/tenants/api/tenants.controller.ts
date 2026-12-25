@@ -21,8 +21,8 @@ import { MfaRequiredGuard } from '../../auth/infrastructure/guards/mfa-required.
 import { Role } from '../../users/domain/enums/role.enum';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { StudioSettingsResponseDto, UpdateStudioSettingsDto } from './dto/studio-settings.dto';
-import { UpdateTenantDto } from './dto/update-tenant.dto';
-import { Tenant } from '../domain/entities/tenant.entity';
+import { StudioTenantResponseDto } from './dto/studio-tenant-response.dto';
+import { UpdateStudioTenantDto } from './dto/update-tenant.dto';
 import { TenantsService } from '../application/tenants.service';
 
 @ApiTags('Tenants')
@@ -58,10 +58,10 @@ export class TenantsController {
     summary: 'Get current tenant',
     description: 'Returns only the current tenant (studio) resolved from authenticated tenant context.',
   })
-  @ApiResponse({ status: 200, description: 'Current tenant returned', type: Tenant, isArray: true })
-  async findAll() {
+  @ApiResponse({ status: 200, description: 'Current tenant returned', type: StudioTenantResponseDto, isArray: true })
+  async findAll(): Promise<StudioTenantResponseDto[]> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
-    return [await this.tenantsService.findOne(tenantId)];
+    return [StudioTenantResponseDto.from(await this.tenantsService.findOne(tenantId))];
   }
 
   @Get(':id')
@@ -71,14 +71,14 @@ export class TenantsController {
     description: 'Cross-tenant access is forbidden. You can only access your own tenant ID.',
   })
   @ApiParam({ name: 'id', description: 'Tenant UUID' })
-  @ApiResponse({ status: 200, description: 'Tenant returned', type: Tenant })
+  @ApiResponse({ status: 200, description: 'Tenant returned', type: StudioTenantResponseDto })
   @ApiResponse({ status: 403, description: 'tenants.cross_tenant_forbidden' })
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
+  async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<StudioTenantResponseDto> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     if (id !== tenantId) {
       throw new ForbiddenException('tenants.cross_tenant_forbidden');
     }
-    return this.tenantsService.findOne(id);
+    return StudioTenantResponseDto.from(await this.tenantsService.findOne(id));
   }
 
   @Patch(':id')
@@ -88,14 +88,17 @@ export class TenantsController {
     description: 'Studio tenant admin can update only the current tenant settings. Cross-tenant updates are forbidden.',
   })
   @ApiParam({ name: 'id', description: 'Tenant UUID' })
-  @ApiResponse({ status: 200, description: 'Tenant updated', type: Tenant })
+  @ApiResponse({ status: 200, description: 'Tenant updated', type: StudioTenantResponseDto })
   @ApiResponse({ status: 403, description: 'tenants.cross_tenant_forbidden' })
-  update(@Param('id', ParseUUIDPipe) id: string, @Body() updateTenantDto: UpdateTenantDto) {
+  async update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() updateTenantDto: UpdateStudioTenantDto,
+  ): Promise<StudioTenantResponseDto> {
     const tenantId = TenantContextService.getTenantIdOrThrow();
     if (id !== tenantId) {
       throw new ForbiddenException('tenants.cross_tenant_forbidden');
     }
-    return this.tenantsService.update(id, updateTenantDto);
+    return StudioTenantResponseDto.from(await this.tenantsService.update(id, updateTenantDto));
   }
 
   @Delete(':id')

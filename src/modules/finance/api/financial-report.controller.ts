@@ -40,7 +40,7 @@ export class FinancialReportController {
   @ApiOperation({ summary: 'Get Profit & Loss Report (PDF)' })
   async getProfitAndLossPdf(@Query() filter: FinancialReportFilterDto, @Res() res: Response) {
     const data = await this.financialReportService.getProfitAndLoss(filter);
-    const pdfBytes = await this.reportGeneratorService.generatePnLPdf(data);
+    const pdfBytes = await this.reportGeneratorService.generatePnLPdf(data, filter);
 
     PdfUtils.sendPdfResponse(res, pdfBytes, 'profit_and_loss.pdf');
   }
@@ -55,7 +55,7 @@ export class FinancialReportController {
   @ApiOperation({ summary: 'Get Revenue by Package Report (PDF)' })
   async getRevenueByPackagePdf(@Query() filter: FinancialReportFilterDto, @Res() res: Response) {
     const data = await this.analyticsService.getRevenueByPackage(filter);
-    const pdfBytes = await this.reportGeneratorService.generateRevenueByPackagePdf(data);
+    const pdfBytes = await this.reportGeneratorService.generateRevenueByPackagePdf(data, filter);
 
     PdfUtils.sendPdfResponse(res, pdfBytes, 'revenue_by_package.pdf');
   }

@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsIanaTimeZone } from '../../../../common/decorators/is-iana-time-zone.decorator';
 import { SubscriptionPlan } from '../../domain/enums';
 
 export class CreateTenantDto {
@@ -17,4 +18,9 @@ export class CreateTenantDto {
   @IsEnum(SubscriptionPlan)
   @IsOptional()
   subscriptionPlan?: SubscriptionPlan;
+
+  @ApiPropertyOptional({ example: 'Asia/Baghdad', description: 'IANA timezone of the studio (default: UTC)' })
+  @IsOptional()
+  @IsIanaTimeZone()
+  timezone?: string;
 }

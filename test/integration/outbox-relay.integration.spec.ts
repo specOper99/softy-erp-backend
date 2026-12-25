@@ -3,6 +3,7 @@ import type { DataSource, Repository } from 'typeorm';
 import { OutboxEvent, OutboxStatus } from '../../src/common/entities/outbox-event.entity';
 import { ConsumerInbox } from '../../src/common/entities/consumer-inbox.entity';
 import { OutboxRelayService } from '../../src/common/services/outbox-relay.service';
+import { createTestDataSource } from '../utils/create-test-datasource';
 
 describe('Outbox relay integration', () => {
   let dataSource: DataSource;
@@ -12,13 +13,11 @@ describe('Outbox relay integration', () => {
 
   const mockQueue = {
     add: jest.fn().mockResolvedValue({ id: 'job-1' }),
+    getFailed: jest.fn().mockResolvedValue([]),
   };
 
   beforeAll(async () => {
-    dataSource = globalThis.__DATA_SOURCE__!;
-    if (!dataSource?.isInitialized) {
-      throw new Error('DataSource not initialized');
-    }
+    dataSource = await createTestDataSource().initialize();
 
     outboxRepository = dataSource.getRepository(OutboxEvent);
     inboxRepository = dataSource.getRepository(ConsumerInbox);
@@ -27,16 +26,17 @@ describe('Outbox relay integration', () => {
 
   afterAll(async () => {
     if (dataSource?.isInitialized) {
-      await inboxRepository.delete({});
-      await outboxRepository.delete({});
+      await inboxRepository.createQueryBuilder().delete().execute();
+      await outboxRepository.createQueryBuilder().delete().execute();
     }
+    await dataSource?.destroy();
   });
 
   beforeEach(async () => {
     jest.clearAllMocks();
     if (dataSource?.isInitialized) {
-      await inboxRepository.delete({});
-      await outboxRepository.delete({});
+      await inboxRepository.createQueryBuilder().delete().execute();
+      await outboxRepository.createQueryBuilder().delete().execute();
     }
   });
 
@@ -101,11 +101,17 @@ describe('Outbox relay integration', () => {
       }),
     );
 
+    // The worker died after the enqueue, before it could mark the row: the row is still pending and claimed.
     await relayService.processOutbox();
     await outboxRepository.update(event.id, { status: OutboxStatus.PENDING, dispatchedAt: null });
     await relayService.processOutbox();
+    expect(mockQueue.add).toHaveBeenCalledTimes(1);
 
-    expect(mockQueue.add).toHaveBeenCalledTimes(2);
+    await outboxRepository.update(event.id, { claimLeaseExpiresAt: new Date(Date.now() - 1000) });
+    await relayService.processOutbox();
+
+    // Same job id both times, so the queue can drop the duplicate.
+    expect(mockQueue.add.mock.calls.map(([, , options]) => options.jobId)).toEqual([event.id, event.id]);
     const rows = await outboxRepository.find({ where: { id: event.id } });
     expect(rows).toHaveLength(1);
   });

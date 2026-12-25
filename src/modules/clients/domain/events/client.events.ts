@@ -1,6 +1,4 @@
-import type { IEvent } from '@nestjs/cqrs';
-
-export class ClientCreatedEvent implements IEvent {
+export class ClientCreatedEvent {
   constructor(
     public readonly clientId: string,
     public readonly tenantId: string,
@@ -17,7 +15,7 @@ export class ClientCreatedEvent implements IEvent {
   }
 }
 
-export class ClientUpdatedEvent implements IEvent {
+export class ClientUpdatedEvent {
   constructor(
     public readonly clientId: string,
     public readonly tenantId: string,
@@ -26,7 +24,7 @@ export class ClientUpdatedEvent implements IEvent {
   ) {}
 }
 
-export class ClientDeletedEvent implements IEvent {
+export class ClientDeletedEvent {
   constructor(
     public readonly clientId: string,
     public readonly tenantId: string,

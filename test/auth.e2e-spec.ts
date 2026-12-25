@@ -1,23 +1,10 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
 import { User } from '../src/modules/users/domain/entities/user.entity';
+import { createE2eApp } from './utils/create-e2e-app';
 import { seedTestDatabase } from './utils/seed-data';
-
-// Mock ThrottlerGuard to always allow requests in tests
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
 
 describe('Auth & Users E2E Tests', () => {
   let app: INestApplication;
@@ -35,40 +22,7 @@ describe('Auth & Users E2E Tests', () => {
       console.warn('Warning: SEED_ADMIN_PASSWORD not set, using default.');
     }
 
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queueBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        queueTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        queuePayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queueNewDeviceLogin: jest.fn().mockResolvedValue(undefined),
-        queueSuspiciousActivity: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed and get Tenant ID
     const dataSource = app.get(DataSource);
@@ -173,6 +127,26 @@ describe('Auth & Users E2E Tests', () => {
           password: testPassword,
         })
         .expect(401);
+    });
+  });
+  describe('POST /api/v1/auth/refresh', () => {
+    it('should exchange a refresh token for a new session', async () => {
+      const refresh = (refreshToken: string) =>
+        request(app.getHttpServer())
+          .post('/api/v1/auth/refresh')
+          .set('Host', registeredTenantHost)
+          .send({ refreshToken });
+
+      const rotated = await refresh(_refreshToken).expect(200);
+      expect(rotated.body.data.refreshToken).not.toBe(_refreshToken);
+      await request(app.getHttpServer())
+        .get('/api/v1/auth/me')
+        .set('Host', registeredTenantHost)
+        .set('Authorization', `Bearer ${rotated.body.data.accessToken}`)
+        .expect(200);
+
+      _refreshToken = rotated.body.data.refreshToken;
+      await refresh('not-a-token-we-issued').expect(401);
     });
   });
 

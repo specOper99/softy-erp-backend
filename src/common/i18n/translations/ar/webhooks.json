@@ -12,5 +12,8 @@
   "request_timeout": "انتهت مهلة طلب webhook",
   "upstream_http_error": "أرجعت نقطة نهاية الويب هوك HTTP {statusCode} {statusMessage}",
   "missing_response_status": "رمز حالة استجابة HTTP مفقود",
-  "operation_aborted": "تم إلغاء العملية"
+  "operation_aborted": "تم إلغاء العملية",
+  "delivery_not_found": "تسليم الويب هوك غير موجود",
+  "delivery_not_replayable": "يمكن فقط إعادة تشغيل التسليمات الفاشلة أو قيد إعادة المحاولة",
+  "delivery_payload_invalid": "حمولة التسليم تفتقد حقول الحدث المطلوبة"
 }

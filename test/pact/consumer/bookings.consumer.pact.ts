@@ -1,6 +1,6 @@
 import { MatchersV3, PactV3 } from '@pact-foundation/pact';
 import axios from 'axios';
-import path from 'path';
+import path from 'node:path';
 
 const { eachLike, like, regex } = MatchersV3;
 

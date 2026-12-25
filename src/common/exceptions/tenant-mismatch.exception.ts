@@ -21,10 +21,10 @@ export class TenantMismatchException extends ForbiddenException {
     entityType?: string;
     entityId?: string;
   }) {
-    const target =
-      options.entityType !== undefined
-        ? `${options.entityType}${options.entityId ? ` (${options.entityId})` : ''}`
-        : 'resource';
+    let target = 'resource';
+    if (options.entityType !== undefined) {
+      target = options.entityId ? `${options.entityType} (${options.entityId})` : options.entityType;
+    }
 
     super({
       code: 'common.tenant_mismatch',

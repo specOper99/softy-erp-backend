@@ -5,5 +5,12 @@
   "invalid_user_id_format": "Invalid user ID format",
   "invalid_file_path": "Invalid file path",
   "invalid_request_type": "Invalid request type",
-  "consent_grant_required": "User must grant {type} consent to proceed"
+  "consent_grant_required": "User must grant {type} consent to proceed",
+  "invalid_transition": "Cannot transition privacy request from {from} to {to}",
+  "admin_required": "Admin role required for this privacy action",
+  "export_not_ready": "Export is not ready for download",
+  "export_expired": "Export download link has expired",
+  "export_too_large": "Export exceeds maximum allowed size",
+  "legal_hold_blocks_deletion": "Legal hold prevents deletion for this request",
+  "self_approval_forbidden": "Another admin has to approve your own request"
 }

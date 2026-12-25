@@ -11,7 +11,7 @@ import { FlagsService } from '../../common/flags/flags.service';
 import { MetricsFactory } from '../../common/services/metrics.factory';
 import { AuditService } from '../audit/application/audit.service';
 import { CatalogService } from '../catalog/application/catalog.service';
-import { FinanceService } from '../finance/application/finance.service';
+import { FINANCE_POSTING_PORT } from '../finance/application/ports/finance-posting.port';
 import { Task } from '../tasks/domain/entities/task.entity';
 import type { User } from '../users/domain/entities/user.entity';
 import { Role } from '../users/domain/enums/role.enum';
@@ -61,7 +61,7 @@ describe('Bookings Security Test', () => {
           },
         },
         { provide: CatalogService, useValue: {} },
-        { provide: FinanceService, useValue: {} },
+        { provide: FINANCE_POSTING_PORT, useValue: {} },
         { provide: AuditService, useValue: {} },
         { provide: BookingStateMachineService, useValue: {} },
         { provide: StaffConflictService, useValue: { checkPackageStaffAvailability: jest.fn() } },
@@ -87,8 +87,8 @@ describe('Bookings Security Test', () => {
 
     await service.findAll(new BookingFilterDto(), fieldStaffUser);
 
-    // Verify leftJoinAndSelect is used for tasks
-    expect(mockQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(Task, 'tasks', expect.any(String));
+    // List path no longer joins tasks (cartesian risk); FIELD_STAFF filter uses EXISTS subquery.
+    expect(mockQueryBuilder.leftJoinAndSelect).not.toHaveBeenCalledWith(Task, 'tasks', expect.any(String));
 
     // Verify EXISTS predicate uses both task_assignees join table and legacy assigned_user_id
     expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(expect.stringContaining('EXISTS'), {

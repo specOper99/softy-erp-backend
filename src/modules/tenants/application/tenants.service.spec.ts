@@ -6,7 +6,9 @@ import { FlagsService } from '../../../common/flags/flags.service';
 import { MetricsFactory } from '../../../common/services/metrics.factory';
 import type { EntityManager, Repository } from 'typeorm';
 import type { CreateTenantDto } from '../api/dto/create-tenant.dto';
+import type { UpdateStudioTenantDto } from '../api/dto/update-tenant.dto';
 import { Tenant } from '../domain/entities/tenant.entity';
+import { SubscriptionPlan } from '../domain/enums/subscription-plan.enum';
 import { TenantStatus } from '../domain/enums/tenant-status.enum';
 import { TenantsService } from './tenants.service';
 
@@ -102,6 +104,28 @@ describe('TenantsService', () => {
     });
   });
 
+  describe('findAllForJobs', () => {
+    it('reads on until the last page, continuing after the last id', async () => {
+      const page = (from: number, size: number) =>
+        Array.from({ length: size }, (_, index) => ({ id: String(from + index).padStart(5, '0') }) as Tenant);
+      const find = jest
+        .spyOn(repository, 'find')
+        .mockResolvedValueOnce(page(0, 500))
+        .mockResolvedValueOnce(page(500, 500))
+        .mockResolvedValueOnce(page(1000, 3));
+      find.mockClear();
+
+      const tenants = await service.findAllForJobs();
+
+      expect(tenants).toEqual(page(0, 1003));
+      expect(find.mock.calls.map(([options]) => (options!.where as { id?: { value: string } }).id?.value)).toEqual([
+        undefined,
+        '00499',
+        '00999',
+      ]);
+    });
+  });
+
   describe('findOne', () => {
     it('should return a tenant if found', async () => {
       const result = await service.findOne('tenant-123');
@@ -141,6 +165,24 @@ describe('TenantsService', () => {
       });
       expect(repository.save).toHaveBeenCalled();
       expect(result).toEqual(mockTenant);
+    });
+
+    it('ignores plan, slug and parent, which only the platform may change', async () => {
+      const saved: Tenant[] = [];
+      jest.spyOn(repository, 'findOne').mockResolvedValueOnce({ ...mockTenant } as Tenant);
+      jest.spyOn(repository, 'save').mockImplementationOnce(async (tenant) => {
+        saved.push(tenant as Tenant);
+        return tenant as Tenant;
+      });
+
+      await service.update('tenant-123', {
+        name: 'New name',
+        subscriptionPlan: SubscriptionPlan.ENTERPRISE,
+        slug: 'taken-over',
+        parentTenantId: 'another-tenant',
+      } as UpdateStudioTenantDto);
+
+      expect(saved).toEqual([{ ...mockTenant, name: 'New name' }]);
     });
 
     it('should throw NotFoundException if tenant to update not found', async () => {

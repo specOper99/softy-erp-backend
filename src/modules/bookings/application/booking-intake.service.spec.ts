@@ -56,7 +56,7 @@ describe('BookingIntakeService', () => {
     });
     processingTypeRepository.find.mockResolvedValue([]);
     dataSource.transaction.mockImplementation(
-      async (callback: (manager: Record<string, jest.Mock>) => Promise<void>) => {
+      async <T>(callback: (manager: Record<string, jest.Mock>) => Promise<T>): Promise<T> => {
         const manager = {
           findOne: jest.fn().mockResolvedValue({
             id: 'client-1',
@@ -77,7 +77,7 @@ describe('BookingIntakeService', () => {
           update: jest.fn(),
         };
         transactionManager = manager;
-        await callback(manager);
+        return callback(manager);
       },
     );
 
@@ -91,6 +91,7 @@ describe('BookingIntakeService', () => {
       eventBus as never,
       processingTypeRepository as never,
       availabilityCacheOwner as unknown as AvailabilityCacheOwnerService,
+      { log: jest.fn() },
     );
   });
 

@@ -20,7 +20,7 @@ interface ReconciliationResult {
   tenantId: string;
   dbStatus: PayoutStatus;
   gatewayStatus: string;
-  mismatchType: 'PENDING_BUT_COMPLETED' | 'PENDING_BUT_FAILED' | 'STATUS_SYNC';
+  mismatchType: 'PENDING_BUT_COMPLETED' | 'PENDING_BUT_FAILED' | 'STATUS_SYNC' | 'AWAITING_BUT_COMPLETED';
   referenceId: string;
 }
 
@@ -76,29 +76,23 @@ export class PayrollReconciliationService {
     // Use Redis-based distributed lock instead of unsafe PostgreSQL advisory locks
     const result = await this.distributedLockService.withLock(
       'payroll:nightly-reconciliation',
-      async () => {
+      async (signal) => {
         const span = this.tracer.startSpan('payroll-reconciliation-job');
 
         try {
           span.setAttribute('job.type', 'nightly-reconciliation');
           this.logger.log('Starting nightly payroll reconciliation...');
 
-          const tenants = await this.tenantsService.findAll();
+          const tenants = await this.tenantsService.findAllForJobs();
           let totalMismatches = 0;
 
           const tenantLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
           await Promise.allSettled(
             tenants.map((tenant) =>
               tenantLimit(async () => {
-                await TenantContextService.run(tenant.id, async () => {
-                  const mismatches = await this.reconcileTenant(tenant.id);
-                  totalMismatches += mismatches.length;
-
-                  const ticketLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
-                  await Promise.allSettled(
-                    mismatches.map((mismatch) => ticketLimit(() => this.createMismatchTicket(mismatch))),
-                  );
-                });
+                // Without the lock another instance may be opening the same tickets.
+                if (signal?.aborted) return;
+                totalMismatches += await this.reconcileTenantAndCreateTickets(tenant.id);
               }),
             ),
           );
@@ -130,6 +124,16 @@ export class PayrollReconciliationService {
    * Reconcile payouts for a specific tenant.
    * Finds PENDING payouts older than 24 hours and verifies their gateway status.
    */
+  /** Reconcile one tenant under CLS and open tickets for each mismatch. */
+  private async reconcileTenantAndCreateTickets(tenantId: string): Promise<number> {
+    return TenantContextService.run(tenantId, async () => {
+      const mismatches = await this.reconcileTenant(tenantId);
+      const ticketLimit = pLimit(FINANCE.BATCH.MAX_CONCURRENCY);
+      await Promise.allSettled(mismatches.map((mismatch) => ticketLimit(() => this.createMismatchTicket(mismatch))));
+      return mismatches.length;
+    });
+  }
+
   async reconcileTenant(tenantId: string): Promise<ReconciliationResult[]> {
     const span = this.tracer.startSpan('reconcile-tenant', {
       attributes: { 'tenant.id': tenantId },
@@ -212,6 +216,22 @@ export class PayrollReconciliationService {
         }
       }
 
+      if (payout.status === PayoutStatus.AWAITING_TRANSFER) {
+        if (gatewayStatus === 'COMPLETED') {
+          this.logger.error(`[CRITICAL] Payout ${payout.id} is COMPLETED at gateway but AWAITING_TRANSFER in DB!`);
+          return {
+            payoutId: payout.id,
+            tenantId: payout.tenantId,
+            dbStatus: PayoutStatus.AWAITING_TRANSFER,
+            gatewayStatus: 'COMPLETED',
+            mismatchType: 'AWAITING_BUT_COMPLETED',
+            referenceId,
+          };
+        }
+        // AWAITING_TRANSFER + gateway AWAITING/PENDING is expected until ops confirms.
+        return null;
+      }
+
       // No mismatch
       return null;
     } catch (error) {
@@ -224,7 +244,10 @@ export class PayrollReconciliationService {
    * Create a ticket for a reconciliation mismatch.
    */
   private async createMismatchTicket(mismatch: ReconciliationResult): Promise<void> {
-    const priority = mismatch.mismatchType === 'PENDING_BUT_COMPLETED' ? TicketPriority.CRITICAL : TicketPriority.HIGH;
+    const priority =
+      mismatch.mismatchType === 'PENDING_BUT_COMPLETED' || mismatch.mismatchType === 'AWAITING_BUT_COMPLETED'
+        ? TicketPriority.CRITICAL
+        : TicketPriority.HIGH;
 
     await this.ticketingService.createTicket({
       title: `[Payroll Reconciliation] ${mismatch.mismatchType} - Payout ${mismatch.payoutId}`,

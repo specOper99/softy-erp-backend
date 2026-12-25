@@ -1,5 +1,5 @@
-import { readFileSync, readdirSync, statSync } from 'fs';
-import { join, relative } from 'path';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
 const repoSrc = join(__dirname);
 const disallowedTaskTypePattern = /\btask[-_ ]?types?\b|TaskTypes?\b|taskType|task_type/i;

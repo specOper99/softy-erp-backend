@@ -28,6 +28,7 @@ describe('OutboxNotificationConsumer', () => {
   let consumerInbox: { tryClaim: jest.Mock; recordProcessed: jest.Mock };
   let notificationService: { createNotification: jest.Mock };
   let usersService: { findByRoles: jest.Mock; findByEmail: jest.Mock };
+  let notificationsService: { shouldSendInApp: jest.Mock };
   let flagsService: { isEnabled: jest.Mock };
   let manager: Record<string, never>;
   let dataSource: { transaction: jest.Mock };
@@ -45,6 +46,7 @@ describe('OutboxNotificationConsumer', () => {
       findByRoles: jest.fn().mockResolvedValue([{ id: 'admin-1' }, { id: 'ops-1' }]),
       findByEmail: jest.fn().mockResolvedValue({ id: 'employee-1', email: 'employee@example.com' }),
     };
+    notificationsService = { shouldSendInApp: jest.fn().mockResolvedValue(true) };
     flagsService = {
       isEnabled: jest.fn().mockReturnValue(true),
     };
@@ -57,6 +59,7 @@ describe('OutboxNotificationConsumer', () => {
       consumerInbox as never,
       notificationService as never,
       usersService as never,
+      notificationsService as never,
       flagsService as never,
     );
 
@@ -80,6 +83,8 @@ describe('OutboxNotificationConsumer', () => {
         type: NotificationType.BOOKING_CREATED,
         metadata: expect.objectContaining({ bookingId: 'booking-1', totalPrice: 1000 }),
       }),
+      // Same transaction as the inbox row, so a retry cannot duplicate the notification.
+      manager,
     );
     expect(consumerInbox.recordProcessed).toHaveBeenCalledWith(
       'outbox-notification-consumer',
@@ -121,6 +126,7 @@ describe('OutboxNotificationConsumer', () => {
           commission: 250,
         }),
       }),
+      manager,
     );
     expect(consumerInbox.recordProcessed).toHaveBeenCalled();
   });
@@ -153,6 +159,21 @@ describe('OutboxNotificationConsumer', () => {
           commissionAccrued: 125,
         }),
       }),
+      manager,
+    );
+    expect(consumerInbox.recordProcessed).toHaveBeenCalled();
+  });
+
+  it('respects in-app preferences per recipient', async () => {
+    notificationsService.shouldSendInApp.mockImplementation(async (userId: string) => userId === 'ops-1');
+
+    await consumer.process(envelope);
+
+    expect(notificationsService.shouldSendInApp).toHaveBeenCalledWith('admin-1', NotificationType.BOOKING_CREATED);
+    expect(notificationService.createNotification).toHaveBeenCalledTimes(1);
+    expect(notificationService.createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'ops-1' }),
+      manager,
     );
     expect(consumerInbox.recordProcessed).toHaveBeenCalled();
   });

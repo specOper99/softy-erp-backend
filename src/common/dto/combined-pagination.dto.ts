@@ -30,7 +30,7 @@ export class CombinedPaginationDto {
   @IsInt()
   @Min(1)
   @Max(100)
-  limit?: number = 20;
+  limit?: number;
 
   @ApiPropertyOptional({ description: 'Alias for limit (offset pagination)', minimum: 1, maximum: 100 })
   @IsOptional()
@@ -46,6 +46,6 @@ export class CombinedPaginationDto {
   }
 
   getTake(): number {
-    return clampPageLimit(this.take ?? this.limit);
+    return clampPageLimit(this.limit ?? this.take);
   }
 }

@@ -95,8 +95,11 @@ export class BookingTrendDto {
 }
 
 export class RevenueStatsDto {
-  @ApiProperty()
+  @ApiProperty({ description: 'Income after refunds' })
   totalRevenue: number;
+
+  @ApiProperty({ description: 'Refunds already taken off totalRevenue' })
+  totalRefunds: number;
 
   @ApiProperty()
   totalExpenses: number;

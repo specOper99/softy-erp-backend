@@ -1,15 +1,8 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import { ThrottlerGuard } from '@nestjs/throttler';
-import { createHmac } from 'crypto';
+import { createHmac } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { AppModule } from '../src/app.module';
-import { IpRateLimitGuard } from '../src/common/guards/ip-rate-limit.guard';
-import { TransformInterceptor } from '../src/common/interceptors';
-import { MailService } from '../src/modules/mail/application/mail.service';
+import { createE2eApp } from './utils/create-e2e-app';
 import { seedTestDatabase } from './utils/seed-data';
 
 function decodeBase32(secret: string): Buffer {
@@ -51,13 +44,6 @@ function generateTotp(secret: string, timestamp = Date.now()): string {
   return (binary % 10 ** digits).toString().padStart(digits, '0');
 }
 
-// Mock ThrottlerGuard to always allow requests in tests
-class MockThrottlerGuard extends ThrottlerGuard {
-  protected override handleRequest(): Promise<boolean> {
-    return Promise.resolve(true);
-  }
-}
-
 describe('MFA E2E Tests', () => {
   let app: INestApplication;
   let accessToken: string;
@@ -65,51 +51,9 @@ describe('MFA E2E Tests', () => {
   const testPassword = 'ComplexPass123!';
   let mfaSecret: string;
   let userTenantId: string;
-  const originalRateLimitEnabled = process.env.RATE_LIMIT_ENABLED;
 
   beforeAll(async () => {
-    process.env.RATE_LIMIT_ENABLED = 'false';
-
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideGuard(ThrottlerGuard)
-      .useClass(MockThrottlerGuard)
-      .overrideGuard(IpRateLimitGuard)
-      .useValue({ canActivate: jest.fn().mockResolvedValue(true) })
-      .overrideProvider(MailService)
-      .useValue({
-        sendBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        sendTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        sendPayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queueBookingConfirmation: jest.fn().mockResolvedValue(undefined),
-        queueTaskAssignment: jest.fn().mockResolvedValue(undefined),
-        queuePayrollNotification: jest.fn().mockResolvedValue(undefined),
-        queuePasswordReset: jest.fn().mockResolvedValue(undefined),
-        queueEmailVerification: jest.fn().mockResolvedValue(undefined),
-        queueNewDeviceLogin: jest.fn().mockResolvedValue(undefined),
-        queueSuspiciousActivity: jest.fn().mockResolvedValue(undefined),
-      })
-      .compile();
-
-    app = moduleFixture.createNestApplication();
-    app.setGlobalPrefix('api');
-    app.enableVersioning({
-      type: VersioningType.URI,
-      defaultVersion: '1',
-    });
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-        transformOptions: {
-          enableImplicitConversion: true,
-        },
-      }),
-    );
-    app.useGlobalInterceptors(new TransformInterceptor());
-    await app.init();
+    app = await createE2eApp();
 
     // Seed database (not needed for MFA test, but kept for future use)
     const dataSource = app.get(DataSource);
@@ -119,7 +63,6 @@ describe('MFA E2E Tests', () => {
   });
 
   afterAll(async () => {
-    process.env.RATE_LIMIT_ENABLED = originalRateLimitEnabled;
     await app.close();
   });
 
@@ -234,10 +177,23 @@ describe('MFA E2E Tests', () => {
 
     const newToken = response.body.data.accessToken;
 
+    // A stolen session alone must not be able to switch MFA off or replace the authenticator.
+    for (const path of ['disable', 'generate', 'recovery-codes/regenerate']) {
+      for (const proof of [{}, { password: 'NotThePassword1!' }]) {
+        const refused = await request(app.getHttpServer())
+          .post(`/api/v1/auth/mfa/${path}`)
+          .set('Authorization', `Bearer ${newToken}`)
+          .set('Host', `${userTenantId}.example.com`)
+          .send(proof);
+        expect({ path, proof, status: refused.status }).toEqual({ path, proof, status: 400 });
+      }
+    }
+
     await request(app.getHttpServer())
       .post('/api/v1/auth/mfa/disable')
       .set('Authorization', `Bearer ${newToken}`)
       .set('Host', `${userTenantId}.example.com`)
+      .send({ password: testPassword })
       .expect(200);
   });
 
@@ -252,6 +208,7 @@ describe('MFA E2E Tests', () => {
       .expect(200);
 
     accessToken = response.body.data.accessToken;
+    expect(accessToken).toBeTruthy();
   });
 
   // Recovery Codes tests
@@ -382,14 +339,14 @@ describe('MFA E2E Tests', () => {
       .post('/api/v1/auth/mfa/recovery-codes/regenerate')
       .set('Authorization', `Bearer ${accessToken}`)
       .set('Host', `${userTenantId}.example.com`)
+      .send({ password: testPassword })
       .expect(200);
 
     expect(response.body.data.codes).toHaveLength(10);
     expect(response.body.data.remaining).toBe(10);
 
     const newCodes = response.body.data.codes;
-    const hasNewCodes = newCodes.some((newCode: string) => !recoveryCodes.includes(newCode));
-    expect(hasNewCodes).toBe(true);
+    expect(newCodes.filter((newCode: string) => recoveryCodes.includes(newCode))).toEqual([]);
   });
 
   it('14. Old recovery codes should not work after regeneration', async () => {
@@ -412,7 +369,7 @@ describe('MFA E2E Tests', () => {
         code: oldCode,
       });
 
-    expect([400, 401]).toContain(response.status);
+    expect(response.status).toBe(401);
   });
 
   it('14. Invalid recovery code should fail', async () => {
@@ -462,9 +419,10 @@ describe('MFA E2E Tests', () => {
       .post('/api/v1/auth/mfa/disable')
       .set('Authorization', `Bearer ${newToken}`)
       .set('Host', `${userTenantId}.example.com`)
+      .send({ code: generateTotp(mfaSecret) })
       .expect(200);
 
-    await request(app.getHttpServer())
+    const finalLogin = await request(app.getHttpServer())
       .post('/api/v1/auth/login')
       .set('Host', `${userTenantId}.example.com`)
       .send({
@@ -472,5 +430,6 @@ describe('MFA E2E Tests', () => {
         password: testPassword,
       })
       .expect(200);
+    expect(finalLogin.body.data.accessToken).toBeTruthy();
   });
 });

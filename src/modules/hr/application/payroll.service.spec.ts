@@ -1,13 +1,14 @@
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { EventBus } from '@nestjs/cqrs';
 import { DataSource } from 'typeorm';
 import { DistributedLockService } from '../../../common/services/distributed-lock.service';
 import { TenantContextService } from '../../../common/services/tenant-context.service';
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import { PayoutRepository } from '../../finance/infrastructure/payout.repository';
-import { FinanceService } from '../../finance/application/finance.service';
-import { WalletService } from '../../finance/application/wallet.service';
+import { PayoutRelayService } from '../../finance/application/payout-relay.service';
+import { WALLET_PORT } from '../../finance/application/ports/wallet.port';
 import { MailService } from '../../mail/application/mail.service';
 import { TenantsService } from '../../tenants/application/tenants.service';
 import { PayrollRun, Profile } from '../domain/entities';
@@ -45,10 +46,6 @@ describe('PayrollService', () => {
     create: jest.fn().mockImplementation((data) => ({ id: 'run-uuid-123', ...data })),
     save: jest.fn().mockImplementation((data) => Promise.resolve(data)),
     find: jest.fn().mockResolvedValue([]),
-  };
-
-  const mockFinanceService = {
-    createTransactionWithManager: jest.fn().mockResolvedValue({ id: 'txn-uuid-123' }),
   };
 
   const mockWalletService = {
@@ -90,7 +87,8 @@ describe('PayrollService', () => {
   };
 
   const mockTenantsService = {
-    findAll: jest.fn().mockResolvedValue([{ id: 'test-tenant-id', slug: 'test-tenant' }]),
+    findAllForJobs: jest.fn().mockResolvedValue([{ id: 'test-tenant-id', slug: 'test-tenant' }]),
+    findOne: jest.fn().mockResolvedValue({ id: 'test-tenant-id', baseCurrency: 'IQD' }),
   };
 
   const mockDistributedLockService = {
@@ -99,6 +97,12 @@ describe('PayrollService', () => {
     acquireWithRetry: jest.fn(),
     withLock: jest.fn().mockImplementation((_resource, fn) => fn()),
     isLocked: jest.fn(),
+  };
+
+  const mockPayoutRelayService = {
+    confirmManualBankTransfer: jest.fn(),
+    reverseUnpaidPostings: jest.fn().mockResolvedValue([]),
+    notifyLedgerRows: jest.fn().mockResolvedValue(undefined),
   };
 
   beforeEach(async () => {
@@ -115,7 +119,10 @@ describe('PayrollService', () => {
         },
         {
           provide: PayoutRepository,
-          useValue: { findOne: jest.fn().mockResolvedValue(null) },
+          useValue: {
+            findOne: jest.fn().mockResolvedValue(null),
+            findAwaitingTransfer: jest.fn().mockResolvedValue([]),
+          },
         },
         {
           provide: getRepositoryToken(Profile),
@@ -125,13 +132,14 @@ describe('PayrollService', () => {
           provide: getRepositoryToken(PayrollRun),
           useValue: mockPayrollRunRepository,
         },
-        { provide: FinanceService, useValue: mockFinanceService },
-        { provide: WalletService, useValue: mockWalletService },
+        { provide: WALLET_PORT, useValue: mockWalletService },
         { provide: MailService, useValue: mockMailService },
         { provide: AuditPublisher, useValue: mockAuditService },
         { provide: DataSource, useValue: mockDataSource },
         { provide: TenantsService, useValue: mockTenantsService },
         { provide: DistributedLockService, useValue: mockDistributedLockService },
+        { provide: PayoutRelayService, useValue: mockPayoutRelayService },
+        { provide: EventBus, useValue: { publish: jest.fn() } },
       ],
     }).compile();
 
@@ -150,10 +158,12 @@ describe('PayrollService', () => {
         expect.objectContaining({
           status: 'PENDING',
           amount: 2150,
+          currency: 'IQD',
         }),
       );
-      // Should NOT create transaction (deferred to relay)
-      expect(mockFinanceService.createTransactionWithManager).not.toHaveBeenCalled();
+      // Only the payout: the relay posts the ledger row when it is paid
+      expect(mockQueryRunner.manager.save).toHaveBeenCalledTimes(1);
+      expect(result.transactionIds).toEqual([]);
       expect(mockQueryRunner.commitTransaction).toHaveBeenCalled();
       expect(result.totalPayout).toBe(2150);
       expect(result.totalEmployees).toBe(1);
@@ -290,6 +300,28 @@ describe('PayrollService', () => {
         }),
       );
       expect(mockPayrollRunRepository.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('when payouts are disabled', () => {
+    const previous = process.env.PAYOUT_GATEWAY;
+    beforeEach(() => {
+      process.env.PAYOUT_GATEWAY = 'disabled';
+    });
+    afterEach(() => {
+      if (previous === undefined) delete process.env.PAYOUT_GATEWAY;
+      else process.env.PAYOUT_GATEWAY = previous;
+    });
+
+    it('refuses a manual run before touching anything', async () => {
+      await expect(service.runPayroll()).rejects.toThrow('hr.payout_gateway_disabled');
+      expect(mockQueryRunner.startTransaction).not.toHaveBeenCalled();
+      expect(mockPayrollRunRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('skips the scheduled run instead of failing every tenant', async () => {
+      await expect(service.runScheduledPayroll()).resolves.toBeUndefined();
+      expect(mockTenantsService.findAllForJobs).not.toHaveBeenCalled();
     });
   });
 

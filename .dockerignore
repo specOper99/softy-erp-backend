@@ -1,9 +1,9 @@
 # Dependencies
-node_modules
+**/node_modules
 npm-debug.log
 
 # Build output (we build in container)
-dist
+**/dist
 
 # Development files
 .git

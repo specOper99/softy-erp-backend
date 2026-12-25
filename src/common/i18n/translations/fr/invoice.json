@@ -1,3 +1,4 @@
 {
-  "booking_not_found": "Réservation avec l'ID {bookingId} non trouvée"
+  "booking_not_found": "Réservation avec l'ID {bookingId} non trouvée",
+  "booking_not_confirmed": "Une facture ne peut être créée que pour une réservation confirmée ou terminée"
 }

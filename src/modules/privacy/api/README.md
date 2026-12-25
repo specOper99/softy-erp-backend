@@ -1,3 +1,3 @@
 # Privacy module — API layer
 
-HTTP controllers (none yet).
+HTTP controllers for GDPR-style export/deletion requests (create, list, get, approve/reject, download).

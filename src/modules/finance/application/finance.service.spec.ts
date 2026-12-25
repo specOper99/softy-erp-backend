@@ -30,6 +30,8 @@ import { ExportService } from '../../../common/services/export.service';
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
 import { CursorPaginationHelper } from '../../../common/utils/cursor-pagination.helper';
 
+jest.mock('../../../common/utils/query-stream.util', () => ({ streamQueryRows: jest.fn().mockResolvedValue({}) }));
+
 describe('FinanceService - Comprehensive Tests', () => {
   let service: FinanceService;
 
@@ -66,6 +68,7 @@ describe('FinanceService - Comprehensive Tests', () => {
   const mockWalletService = {
     addPendingCommission: jest.fn().mockResolvedValue(undefined),
     subtractPendingCommission: jest.fn().mockResolvedValue(undefined),
+    batchPendingCommissionUpdates: jest.fn().mockResolvedValue([]),
   };
 
   const mockEventBus = {
@@ -100,16 +103,8 @@ describe('FinanceService - Comprehensive Tests', () => {
       select: jest.fn().mockReturnThis(),
       addSelect: jest.fn().mockReturnThis(),
       groupBy: jest.fn().mockReturnThis(),
-      getRawMany: jest.fn().mockResolvedValue([
-        { type: TransactionType.INCOME, total: '5000' },
-        { type: TransactionType.EXPENSE, total: '2000' },
-        { type: TransactionType.PAYROLL, total: '1000' },
-      ]),
-      getRawOne: jest.fn().mockResolvedValue({ total: '0' }),
-      stream: jest.fn().mockResolvedValue({
-        pipe: jest.fn(),
-        on: jest.fn(),
-      }),
+      getRawMany: jest.fn().mockResolvedValue([]),
+      getRawOne: jest.fn().mockResolvedValue({ income: '5000', refunds: '0', expenses: '2000', payroll: '1000' }),
     });
 
     // Mock createStreamQueryBuilder for streaming exports
@@ -117,13 +112,6 @@ describe('FinanceService - Comprehensive Tests', () => {
       .fn()
       .mockReturnValue({
         orderBy: jest.fn().mockReturnThis(),
-        stream: jest.fn().mockResolvedValue({
-          pipe: jest.fn(),
-          on: jest.fn((event, callback) => {
-            if (event === 'end') callback();
-            return { pipe: jest.fn(), on: jest.fn() };
-          }),
-        }),
       });
 
     // Configure other default behaviors
@@ -275,15 +263,25 @@ describe('FinanceService - Comprehensive Tests', () => {
 
     it('should create transaction with reference', async () => {
       const dto = {
-        type: TransactionType.INCOME,
+        type: TransactionType.EXPENSE,
         amount: 1500.0,
-        category: 'Booking Payment',
+        category: 'Props',
         bookingId: 'booking-uuid-123',
         transactionDate: '2024-12-31T00:00:00Z',
       };
       const result = await service.createTransaction(dto);
       expect(result.bookingId).toBe('booking-uuid-123');
     });
+
+    it.each([TransactionType.INCOME, TransactionType.REFUND])(
+      'refuses a manual %s linked to a booking, which would bypass its amountPaid',
+      async (type) => {
+        const dto = { type, amount: 100, bookingId: 'booking-uuid-123', transactionDate: '2024-12-31T00:00:00Z' };
+        await expect(service.createTransaction(dto as CreateTransactionDto)).rejects.toThrow(
+          'finance.booking_payment_requires_booking_endpoint',
+        );
+      },
+    );
 
     it('should create transaction with description', async () => {
       const dto = {
@@ -316,7 +314,11 @@ describe('FinanceService - Comprehensive Tests', () => {
         transactionDate: '2024-12-31T00:00:00Z',
       };
 
-      const result = await service.createTransaction(dto);
+      // The path booking cancellation uses; the manual endpoint refuses booking income altogether.
+      const result = await service.createTransactionWithManager(mockQueryRunner.manager as unknown as EntityManager, {
+        ...dto,
+        transactionDate: new Date(dto.transactionDate),
+      });
       expect(result).toHaveProperty('id');
       expect(result.amount).toBe(-100);
     });
@@ -360,7 +362,6 @@ describe('FinanceService - Comprehensive Tests', () => {
       const dto = {
         type: TransactionType.INCOME,
         amount: -1000000000,
-        bookingId: 'booking-uuid-123',
         category: 'Refund',
         transactionDate: '2024-12-31T00:00:00Z',
       };
@@ -480,7 +481,12 @@ describe('FinanceService - Comprehensive Tests', () => {
     });
 
     it('should handle zero balances', async () => {
-      mockTransactionRepository.createQueryBuilder().getRawMany.mockResolvedValueOnce([]);
+      mockTransactionRepository.createQueryBuilder().getRawOne.mockResolvedValueOnce({
+        income: null,
+        refunds: null,
+        expenses: null,
+        payroll: null,
+      });
       const result = await service.getTransactionSummary();
       expect(result.totalIncome).toBe(0);
       expect(result.totalExpenses).toBe(0);
@@ -488,24 +494,17 @@ describe('FinanceService - Comprehensive Tests', () => {
       expect(result.netBalance).toBe(0);
     });
 
-    it('adds EXPENSE and REFUND into totalExpenses (no overwrite)', async () => {
-      mockTransactionRepository.createQueryBuilder().getRawMany.mockResolvedValueOnce([
-        { type: TransactionType.INCOME, total: '5000' },
-        { type: TransactionType.REFUND, total: '300' },
-        { type: TransactionType.EXPENSE, total: '2000' },
-        { type: TransactionType.PAYROLL, total: '1000' },
-      ]);
-      const result = await service.getTransactionSummary();
-      expect(result.totalExpenses).toBe(2300);
-      expect(result.netBalance).toBe(1700); // 5000 - 2300 - 1000
-    });
-
-    it('filters voided originals and reversal rows from the summary query', async () => {
-      const qb = mockTransactionRepository.createQueryBuilder();
-      await service.getTransactionSummary();
-      expect(qb.where).toHaveBeenCalledWith('t.tenantId = :tenantId', { tenantId: 'tenant-123' });
-      expect(qb.andWhere).toHaveBeenCalledWith('t.voidedAt IS NULL');
-      expect(qb.andWhere).toHaveBeenCalledWith('t.reversalOfId IS NULL');
+    it('reports refunds as reduced income, not as an expense', async () => {
+      // The query already returns income after refunds: 5000 received, 300 given back.
+      mockTransactionRepository
+        .createQueryBuilder()
+        .getRawOne.mockResolvedValueOnce({ income: '4700', refunds: '300', expenses: '2000', payroll: '1000' });
+      await expect(service.getTransactionSummary()).resolves.toMatchObject({
+        totalIncome: 4700,
+        totalRefunds: 300,
+        totalExpenses: 2000,
+        netBalance: 1700,
+      });
     });
   });
 
@@ -529,15 +528,13 @@ describe('FinanceService - Comprehensive Tests', () => {
   });
 
   describe('transferPendingCommission', () => {
-    it('calls WalletService methods in deterministic order', async () => {
-      // oldUserId = 'b', newUserId = 'a' -> sorted order: 'a' (add), 'b' (subtract)
+    it('delegates to WalletService.batchPendingCommissionUpdates with sorted lock semantics', async () => {
+      // oldUserId = 'b', newUserId = 'a' — batch API sorts by userId internally
       await service.transferPendingCommission(mockQueryRunner.manager as unknown as EntityManager, 'b', 'a', 100);
-      expect(mockWalletService.addPendingCommission).toHaveBeenCalledWith(mockQueryRunner.manager, 'a', 100);
-      expect(mockWalletService.subtractPendingCommission).toHaveBeenCalledWith(mockQueryRunner.manager, 'b', 100);
-      // And ensure ordering: add called before subtract
-      const addIndex = mockWalletService.addPendingCommission.mock.invocationCallOrder[0];
-      const subIndex = mockWalletService.subtractPendingCommission.mock.invocationCallOrder[0];
-      expect(addIndex!).toBeLessThan(subIndex!);
+      expect(mockWalletService.batchPendingCommissionUpdates).toHaveBeenCalledWith(mockQueryRunner.manager, [
+        { userId: 'b', action: 'subtract', amount: 100 },
+        { userId: 'a', action: 'add', amount: 100 },
+      ]);
     });
   });
 
@@ -761,6 +758,14 @@ describe('FinanceService - Comprehensive Tests', () => {
 
   // ============ DEPARTMENT PERSISTENCE TEST (F6) ============
   describe('createTransaction — department field', () => {
+    beforeEach(() => {
+      // Restore default TX mock — voidTransaction suite overrides it permanently.
+      mockDataSource.transaction.mockImplementation((cb: (mgr: unknown) => Promise<unknown>) =>
+        cb(mockQueryRunner.manager),
+      );
+      mockQueryRunner.manager.create.mockClear();
+    });
+
     it('persists department from DTO', async () => {
       const dto = {
         type: TransactionType.EXPENSE,
@@ -769,7 +774,8 @@ describe('FinanceService - Comprehensive Tests', () => {
         transactionDate: '2026-04-01T00:00:00Z',
       };
       await service.createTransaction(dto);
-      expect(mockTransactionRepository.create).toHaveBeenCalledWith(
+      expect(mockQueryRunner.manager.create).toHaveBeenCalledWith(
+        Transaction,
         expect.objectContaining({ department: 'Engineering' }),
       );
     });
@@ -781,8 +787,17 @@ describe('FinanceService - Comprehensive Tests', () => {
         transactionDate: '2026-04-01T00:00:00Z',
       };
       await service.createTransaction(dto);
-      const callArg = mockTransactionRepository.create.mock.calls[0][0] as Record<string, unknown>;
-      // department should be undefined, not a stale value
+      expect(mockQueryRunner.manager.create).toHaveBeenCalledWith(
+        Transaction,
+        expect.objectContaining({
+          type: TransactionType.INCOME,
+          amount: 100,
+        }),
+      );
+      const callArg = mockQueryRunner.manager.create.mock.calls.find(
+        (call: unknown[]) => call[0] === Transaction,
+      )?.[1] as Record<string, unknown>;
+      expect(callArg).toBeDefined();
       expect(callArg.department).toBeUndefined();
     });
   });

@@ -10,7 +10,7 @@ import {
 } from '../../../../test/helpers/mock-factories';
 import { AvailabilityCacheOwnerService } from '../../../common/cache/availability-cache-owner.service';
 import { CacheUtilsService } from '../../../common/cache/cache-utils.service';
-import type { PaginationDto } from '../../../common/dto/pagination.dto';
+import type { CombinedPaginationDto } from '../../../common/dto/combined-pagination.dto';
 import { AuditPublisher } from '../../audit/application/audit.publisher';
 import type { CreateServicePackageDto, UpdateServicePackageDto } from '../api/dto';
 import type { ServicePackage } from '../domain/entities/service-package.entity';
@@ -160,7 +160,7 @@ describe('CatalogService', () => {
         limit: 10,
         getSkip: () => 0,
         getTake: () => 10,
-      } as unknown as PaginationDto);
+      } as unknown as CombinedPaginationDto);
 
       expect(cacheUtils.get).toHaveBeenCalled();
       expect(packageRepo.createQueryBuilder).not.toHaveBeenCalled();
@@ -175,7 +175,7 @@ describe('CatalogService', () => {
         limit: 10,
         getSkip: () => 0,
         getTake: () => 10,
-      } as unknown as PaginationDto);
+      } as unknown as CombinedPaginationDto);
 
       expect(packageRepo.createQueryBuilder).toHaveBeenCalled();
       expect(cacheUtils.set).toHaveBeenCalled();

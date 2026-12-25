@@ -55,7 +55,8 @@ describe('Tenant scoping in QueryBuilder usages', () => {
           if (file.endsWith('tenant-aware.repository.ts')) continue;
 
           const window = lines.slice(i, i + 20).join('\n');
-          const hasWhereCall = /\.where\(/.test(window);
+          // Match .where( but not .andWhere( / .orWhere(
+          const hasWhereCall = /(?<!and|or)\.where\(/.test(window);
           const hasTenantFilter = /tenantId/.test(window);
 
           if (hasWhereCall && !hasTenantFilter) {
@@ -65,9 +66,7 @@ describe('Tenant scoping in QueryBuilder usages', () => {
       }
     }
 
-    if (failures.length > 0) {
-      throw new Error(`Found createQueryBuilder usages without tenant scoping:\n${failures.join('\n')}`);
-    }
+    expect(failures).toEqual([]);
   });
 
   it('search filters in tasks/catalog/hr use tenant-safe single andWhere clauses', () => {

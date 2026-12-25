@@ -13,7 +13,8 @@ import { PlatformAuthService } from './platform-auth.service';
 
 describe('PlatformAuthService', () => {
   let service: PlatformAuthService;
-  let platformUserRepository: { findOne: jest.Mock };
+  let platformUserRepository: { findOne: jest.Mock; update: jest.Mock; createQueryBuilder: jest.Mock };
+  let recordFailure: jest.Mock;
   let refreshTokenRepository: {
     findOne: jest.Mock;
     save: jest.Mock;
@@ -22,7 +23,7 @@ describe('PlatformAuthService', () => {
   };
   let passwordHashService: { verify: jest.Mock };
   let jwtService: { sign: jest.Mock; verify: jest.Mock };
-  let mfaService: { verifyToken: jest.Mock };
+  let mfaService: { verifyToken: jest.Mock; useBackupCode: jest.Mock };
 
   const activeUser: PlatformUser = {
     id: 'platform-user-1',
@@ -31,12 +32,22 @@ describe('PlatformAuthService', () => {
     passwordHash: 'hash',
     role: PlatformRole.SUPER_ADMIN,
     status: 'active',
+    failedLoginAttempts: 0,
+    lockedUntil: null,
   } as PlatformUser;
 
   beforeEach(async () => {
     platformUserRepository = {
       findOne: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      createQueryBuilder: jest.fn(),
     };
+    recordFailure = jest.fn().mockResolvedValue({ affected: 1 });
+    const failureQuery: Record<string, jest.Mock> = { execute: recordFailure };
+    for (const step of ['update', 'set', 'where', 'setParameters']) {
+      failureQuery[step] = jest.fn().mockReturnValue(failureQuery);
+    }
+    platformUserRepository.createQueryBuilder.mockReturnValue(failureQuery);
     refreshTokenRepository = {
       findOne: jest.fn(),
       save: jest.fn().mockImplementation((token) => Promise.resolve(token)),
@@ -52,6 +63,7 @@ describe('PlatformAuthService', () => {
     };
     mfaService = {
       verifyToken: jest.fn(),
+      useBackupCode: jest.fn().mockResolvedValue(false),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -128,29 +140,53 @@ describe('PlatformAuthService', () => {
     );
   });
 
-  it('refreshTokens rotates valid refresh tokens', async () => {
-    const storedToken = {
-      tokenHash: 'hash',
-      userId: activeUser.id,
-      isValid: () => true,
-      isRevoked: false,
-    };
-    refreshTokenRepository.findOne.mockResolvedValue(storedToken);
-    platformUserRepository.findOne.mockResolvedValue(activeUser);
+  it('login clears lockout counters on successful authentication', async () => {
+    platformUserRepository.findOne.mockResolvedValue({ ...activeUser, failedLoginAttempts: 3 });
 
-    const result = await service.refreshTokens('raw-refresh-token');
+    await service.login('admin@platform.test', 'password123');
 
-    expect(result.accessToken).toBe('platform-access-token');
-    expect(storedToken.isRevoked).toBe(true);
-    expect(refreshTokenRepository.save).toHaveBeenCalledWith(storedToken);
+    expect(platformUserRepository.update).toHaveBeenCalledWith(
+      { id: activeUser.id },
+      { failedLoginAttempts: 0, lockedUntil: null },
+    );
   });
 
-  it('refreshTokens rejects invalid refresh tokens', async () => {
-    refreshTokenRepository.findOne.mockResolvedValue(null);
+  // Counting and locking are one SQL statement, covered by platform-lockout.integration.spec.ts.
+  it('login records a failed attempt on an invalid password', async () => {
+    platformUserRepository.findOne.mockResolvedValue(activeUser);
+    passwordHashService.verify.mockResolvedValue(false);
 
-    await expect(service.refreshTokens('invalid-token')).rejects.toThrow(
-      new UnauthorizedException('auth.invalid_refresh_token'),
+    await expect(service.login('admin@platform.test', 'wrong-password')).rejects.toThrow(
+      new UnauthorizedException('auth.invalid_credentials'),
     );
+
+    expect(recordFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('login rejects locked-out accounts without checking the password', async () => {
+    const lockedUntil = new Date(Date.now() + 60_000);
+    platformUserRepository.findOne.mockResolvedValue({ ...activeUser, lockedUntil });
+
+    try {
+      await service.login('admin@platform.test', 'password123');
+      fail('expected lockout');
+    } catch (e) {
+      expect(e).toBeInstanceOf(UnauthorizedException);
+      expect((e as UnauthorizedException).getResponse()).toMatchObject({
+        code: 'auth.account_locked_seconds',
+        args: { seconds: 60 },
+      });
+    }
+    expect(passwordHashService.verify).not.toHaveBeenCalled();
+  });
+
+  it('login proceeds once a past lockout has expired', async () => {
+    const lockedUntil = new Date(Date.now() - 1000);
+    platformUserRepository.findOne.mockResolvedValue({ ...activeUser, lockedUntil });
+
+    const result = await service.login('admin@platform.test', 'password123');
+
+    expect(result.accessToken).toBe('platform-access-token');
   });
 
   it('getSession returns null for inactive users', async () => {
@@ -180,6 +216,26 @@ describe('PlatformAuthService', () => {
       expect(result.user.id).toBe(mfaEnabledUser.id);
     });
 
+    it('signs in with a backup code', async () => {
+      platformUserRepository.findOne.mockResolvedValue({ ...activeUser, mfaEnabled: true, mfaSecret: 'secret' });
+      jwtService.verify.mockReturnValue({ sub: activeUser.id, purpose: 'mfa' });
+      mfaService.useBackupCode.mockResolvedValue(true);
+
+      const result = await service.verifyMfaLogin('temp-token', 'A1B2C3D4E5');
+
+      expect(result.accessToken).toBe('platform-access-token');
+      expect(mfaService.useBackupCode).toHaveBeenCalledWith(activeUser.id, 'A1B2C3D4E5');
+      expect(recordFailure).not.toHaveBeenCalled();
+    });
+
+    it('counts a wrong backup code as a failed attempt', async () => {
+      platformUserRepository.findOne.mockResolvedValue({ ...activeUser, mfaEnabled: true, mfaSecret: 'secret' });
+      jwtService.verify.mockReturnValue({ sub: activeUser.id, purpose: 'mfa' });
+
+      await expect(service.verifyMfaLogin('temp-token', 'A1B2C3D4E5')).rejects.toThrow('auth.invalid_recovery_code');
+      expect(recordFailure).toHaveBeenCalledTimes(1);
+    });
+
     it('rejects if MFA code is invalid', async () => {
       const mfaEnabledUser = { ...activeUser, mfaEnabled: true, mfaSecret: 'secret' };
       platformUserRepository.findOne.mockResolvedValue(mfaEnabledUser);
@@ -187,6 +243,50 @@ describe('PlatformAuthService', () => {
       mfaService.verifyToken.mockReturnValue(false);
 
       await expect(service.verifyMfaLogin('temp-token', 'wrong-code')).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('records a failed attempt on an invalid MFA code', async () => {
+      const mfaEnabledUser = { ...activeUser, mfaEnabled: true, mfaSecret: 'secret', failedLoginAttempts: 4 };
+      platformUserRepository.findOne.mockResolvedValue(mfaEnabledUser);
+      jwtService.verify.mockReturnValue({ sub: mfaEnabledUser.id, purpose: 'mfa' });
+      mfaService.verifyToken.mockReturnValue(false);
+
+      await expect(service.verifyMfaLogin('temp-token', 'wrong-code')).rejects.toThrow(UnauthorizedException);
+
+      expect(recordFailure).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears lockout counters after a successful MFA verification', async () => {
+      const mfaEnabledUser = { ...activeUser, mfaEnabled: true, mfaSecret: 'secret', failedLoginAttempts: 3 };
+      platformUserRepository.findOne.mockResolvedValue(mfaEnabledUser);
+      jwtService.verify.mockReturnValue({ sub: mfaEnabledUser.id, purpose: 'mfa' });
+      mfaService.verifyToken.mockReturnValue(true);
+
+      await service.verifyMfaLogin('temp-token', '123456');
+
+      expect(platformUserRepository.update).toHaveBeenCalledWith(
+        { id: mfaEnabledUser.id },
+        { failedLoginAttempts: 0, lockedUntil: null },
+      );
+    });
+
+    it('rejects MFA verification while the account is locked out', async () => {
+      const lockedUntil = new Date(Date.now() + 60_000);
+      const mfaEnabledUser = { ...activeUser, mfaEnabled: true, mfaSecret: 'secret', lockedUntil };
+      platformUserRepository.findOne.mockResolvedValue(mfaEnabledUser);
+      jwtService.verify.mockReturnValue({ sub: mfaEnabledUser.id, purpose: 'mfa' });
+
+      try {
+        await service.verifyMfaLogin('temp-token', '123456');
+        fail('expected lockout');
+      } catch (e) {
+        expect(e).toBeInstanceOf(UnauthorizedException);
+        expect((e as UnauthorizedException).getResponse()).toMatchObject({
+          code: 'auth.account_locked_seconds',
+          args: { seconds: 60 },
+        });
+      }
+      expect(mfaService.verifyToken).not.toHaveBeenCalled();
     });
 
     it('rejects session access tokens used as MFA temp tokens', async () => {

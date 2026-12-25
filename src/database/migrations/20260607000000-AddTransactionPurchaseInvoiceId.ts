@@ -14,7 +14,7 @@ import type { MigrationInterface, QueryRunner } from 'typeorm';
  *    expense.  That ambiguity made the link impossible to query from the
  *    transaction side and made the XOR-style protection around purchase
  *    invoices unenforceable.
- *  - The original plan (TODO in `transaction.entity.ts`) was to add the column
+ *  - The original plan (noted in `transaction.entity.ts`) was to add the column
  *    and extend the check constraint as soon as the FK was feasible.  This is
  *    that migration.
  *
